@@ -98,7 +98,7 @@ defmodule Monitorex.MixProject do
     [
       {:phoenix, "~> 1.8"},
       {:phoenix_live_view, "~> 1.2"},
-      {:igniter, "~> 0.8.5", optional: true},
+      {:igniter, "~> 0.9.0", optional: true},
       {:telemetry, "~> 1.4"},
       {:jason, "~> 1.4"},
       {:esbuild, "~> 0.10.0", runtime: false},
