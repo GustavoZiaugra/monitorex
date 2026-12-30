@@ -2,12 +2,14 @@ defmodule Monitorex.Components.Live.HostDetailPage do
   @moduledoc """
   LiveComponent that shows detailed statistics for a specific outbound host.
 
-  Receives a `:host` param identifying the host and an optional `:page` param.
+  Receives a `:host` param identifying the host and an optional `:recent_page` param.
   Displays summary cards (Total Requests, Endpoints, Avg Latency, Error Rate),
   a per-endpoint breakdown table, and a paginated recent requests feed.
   """
   use Phoenix.LiveComponent
-  import Monitorex.Components.Live.Helpers, only: [format_timestamp: 1]
+
+  import Monitorex.Components.Live.Helpers,
+    only: [format_timestamp: 1, page_number: 2, page_query: 2]
 
   alias Monitorex.ClusterPage
   alias Monitorex.Components.Core
@@ -22,13 +24,12 @@ defmodule Monitorex.Components.Live.HostDetailPage do
 
     endpoints = ClusterPage.list_endpoints_for_host(host)
 
-    page = max(1, assigns[:recent_page] || 1)
     page_size = assigns[:page_size] || @page_size
-    offset = (page - 1) * page_size
-
-    recent = ClusterPage.list_recent_outbound(host: host, limit: page_size, offset: offset)
     total_count = ClusterPage.count_recent_outbound(host: host)
     total_pages = max(1, ceil(total_count / page_size))
+    page = page_number(assigns[:recent_page], total_pages)
+    offset = (page - 1) * page_size
+    recent = ClusterPage.list_recent_outbound(host: host, limit: page_size, offset: offset)
 
     sort_by = assigns[:sort_by] || "requests"
     sort_dir = assigns[:sort_dir] || "desc"
@@ -72,33 +73,24 @@ defmodule Monitorex.Components.Live.HostDetailPage do
 
     new_dir = if key == current_sort and current_dir == "asc", do: "desc", else: "asc"
 
-    base = "?page=host&host=#{URI.encode(socket.assigns.host)}"
-    send(self(), {:navigate, base <> "&sort_by=#{key}&sort_dir=#{new_dir}"})
+    params = [host: socket.assigns.host, sort_by: key, sort_dir: new_dir]
+    send(self(), {:navigate, page_query("host", params)})
 
     {:noreply, socket}
   end
 
   @impl true
   def handle_event("go_recent_page", %{"page" => page_str}, socket) do
-    page = String.to_integer(page_str)
-    base = "?page=host&host=#{URI.encode(socket.assigns.host)}"
+    %{host: key, sort_by: sort_by, sort_dir: sort_dir} = socket.assigns
 
-    sort_params =
-      %{
-        "sort_by" => socket.assigns.sort_by,
-        "sort_dir" => socket.assigns.sort_dir
-      }
-      |> Enum.reject(fn {k, v} ->
-        (k == "sort_by" and v == "requests") or (k == "sort_dir" and v == "desc")
-      end)
-      |> Map.new()
+    params = [
+      host: key,
+      sort_by: if(sort_by != "requests", do: sort_by),
+      sort_dir: if(sort_dir != "desc", do: sort_dir),
+      recent_page: page_str
+    ]
 
-    query =
-      sort_params
-      |> Map.put("recent_page", page)
-      |> Enum.map_join("&", fn {k, v} -> "#{k}=#{URI.encode(to_string(v))}" end)
-
-    send(self(), {:navigate, base <> "&" <> query})
+    send(self(), {:navigate, page_query("host", params)})
     {:noreply, socket}
   end
 
@@ -109,7 +101,7 @@ defmodule Monitorex.Components.Live.HostDetailPage do
       <Core.back_link to={back_href(assigns, "/")} label="Back to Outbound" />
 
       <Core.page_header title={@host} subtitle="Host detail and performance metrics">
-        <Core.export_button page_name="host_detail" prefix={@mount_prefix} />
+        <Core.export_button page_name="host_detail" prefix={@mount_prefix} params={[host: @host]} />
         </Core.page_header>
 
       <div class="summary-cards">

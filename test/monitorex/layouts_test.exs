@@ -69,7 +69,7 @@ defmodule Monitorex.LayoutsTest do
       assert html =~ ~s{href="/monitoring/"}
       assert html =~ ~s{href="/monitoring/outbound_recent"}
       assert html =~ ~s{href="/monitoring/inbound_consumers"}
-      assert html =~ ~s{href="/monitoring/cluster"}
+      assert html =~ ~s{href="/monitoring/alerts"}
       refute html =~ ~s{href="/outbound_recent"}
     end
 
@@ -111,7 +111,8 @@ defmodule Monitorex.LayoutsTest do
       assert html =~ "Overview"
       assert html =~ "Consumers"
       assert html =~ "Recent"
-      assert html =~ "Nodes"
+      # There is no page about nodes
+      refute html =~ "Nodes"
     end
 
     test "renders flash messages when present" do

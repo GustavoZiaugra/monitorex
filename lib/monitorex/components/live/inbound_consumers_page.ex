@@ -7,7 +7,7 @@ defmodule Monitorex.Components.Live.InboundConsumersPage do
   Supports sortable columns with state persisted in URL params.
   """
   use Phoenix.LiveComponent
-  import Monitorex.Components.Live.Helpers, only: [format_timestamp: 1]
+  import Monitorex.Components.Live.Helpers, only: [format_timestamp: 1, page_query: 2]
 
   alias Monitorex.ClusterPage
   alias Monitorex.Components.Core
@@ -44,8 +44,7 @@ defmodule Monitorex.Components.Live.InboundConsumersPage do
     new_dir =
       if key == current_sort and current_dir == "desc", do: "asc", else: "desc"
 
-    base = "?page=inbound_consumers&sort_by=#{key}&sort_dir=#{new_dir}"
-    send(self(), {:navigate, base})
+    send(self(), {:navigate, page_query("inbound_consumers", sort_by: key, sort_dir: new_dir)})
     {:noreply, socket}
   end
 

@@ -159,7 +159,7 @@ defmodule Monitorex.Components.Live.OutboundOverviewPageTest do
                OutboundOverviewPage.handle_event("select_node", %{"select_node" => ""}, socket)
 
       assert_received {:navigate, url}
-      assert url =~ "node="
+      assert url == "?page=outbound"
     end
   end
 

@@ -15,7 +15,7 @@ defmodule Monitorex.Layouts do
     * HTML5 doctype and responsive viewport meta
     * CSRF token and LiveSocket path metas for the LiveView client
     * Versioned CSS and JS asset links
-    * Sidebar navigation with icons for Outbound, Inbound, and Cluster nodes
+    * Sidebar navigation with icons for Outbound, Inbound, and Analysis
     * Flash group rendering
     * Main content area yielding `@inner_content`
 
@@ -122,19 +122,6 @@ defmodule Monitorex.Layouts do
                 <line x1="12" y1="17" x2="12.01" y2="17" />
               </svg>
               Alerts
-            </a>
-          </div>
-
-          <div class="nav-section-label">Cluster</div>
-          <div class="nav-links">
-            <a href={nav_href(@mount_prefix, "/cluster")}>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="2" y="2" width="8" height="8" rx="2" />
-                <rect x="14" y="2" width="8" height="8" rx="2" />
-                <rect x="2" y="14" width="8" height="8" rx="2" />
-                <rect x="14" y="14" width="8" height="8" rx="2" />
-              </svg>
-              Nodes
             </a>
           </div>
         </nav>

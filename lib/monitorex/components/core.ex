@@ -23,7 +23,8 @@ defmodule Monitorex.Components.Core do
 
   ## Assigns
 
-    * `columns` — list of maps with `:label`, `:key`, and optional `:sortable?` (boolean)
+    * `columns` — list of maps with `:label`, `:key`, optional `:sortable?` (boolean),
+      and optional `:link` (a function that returns the URL of the cell for a row)
     * `rows` — list of maps (each map has keys matching those in columns)
     * `empty_message` — string to show when there are no rows
 
@@ -46,7 +47,7 @@ defmodule Monitorex.Components.Core do
           <tr>
             <th :for={col <- @columns} class={["data-table-th", if(col[:sortable?], do: "sortable")]} phx-click={if(col[:sortable?], do: "sort")} phx-target={@target} phx-value-key={col[:key]}>
               <%= col.label %>
-              <%= if @sort_by == col[:key] do %>
+              <%= if @sort_by && to_string(@sort_by) == to_string(col[:key]) do %>
                 <span class="sort-indicator"><%= if @sort_dir == "asc", do: "▲", else: "▼" %></span>
               <% end %>
             </th>
@@ -55,7 +56,11 @@ defmodule Monitorex.Components.Core do
         <tbody>
           <tr :for={row <- @rows} class="data-table-row">
             <td :for={col <- @columns} class="data-table-td" data-label={col.label}>
-              <%= Map.get(row, col.key) %>
+              <%= if col[:link] do %>
+                <a href={col.link.(row)} class="data-table-link"><%= Map.get(row, col.key) %></a>
+              <% else %>
+                <%= Map.get(row, col.key) %>
+              <% end %>
             </td>
           </tr>
           <tr :if={@rows == []}>
@@ -203,12 +208,14 @@ defmodule Monitorex.Components.Core do
 
   def node_selector(assigns) do
     ~H"""
-    <select name={@event} class="node-selector" phx-change={@event} phx-target={@target}>
-      <option value="">All Nodes</option>
-      <option :for={node <- @nodes} value={node} selected={node == @selected}>
-        <%= node %>
-      </option>
-    </select>
+    <form id={"#{@event}-form"} phx-change={@event} phx-submit={@event} phx-target={@target} phx-auto-recover="ignore">
+      <select name={@event} class="node-selector">
+        <option value="">All Nodes</option>
+        <option :for={node <- @nodes} value={node} selected={node == @selected}>
+          <%= node %>
+        </option>
+      </select>
+    </form>
     """
   end
 
@@ -261,12 +268,15 @@ defmodule Monitorex.Components.Core do
         ‹ Prev
       </button>
 
-      <button :for={page <- visible_pages(@current, @total)}
-        class={["page-btn", if(page == @current, do: "active")]}
-        phx-click={@event} phx-target={@target} phx-value-page={page}
-        disabled={page == @current}>
-        <%= page %>
-      </button>
+      <%= for page <- visible_pages(@current, @total) do %>
+        <span :if={page == :ellipsis} class="page-info">…</span>
+        <button :if={page != :ellipsis}
+          class={["page-btn", if(page == @current, do: "active")]}
+          phx-click={@event} phx-target={@target} phx-value-page={page}
+          disabled={page == @current}>
+          <%= page %>
+        </button>
+      <% end %>
 
       <button class="page-btn" :if={@current < @total} phx-click={@event} phx-target={@target} phx-value-page={@current + 1} disabled={@current >= @total}>
         Next ›
@@ -293,16 +303,19 @@ defmodule Monitorex.Components.Core do
 
     * `page_name` — identifier used for the filename (e.g., "outbound_overview")
     * `prefix` — dashboard mount prefix (default: "/")
+    * `params` — what the page shows, such as `[host: "a.example.com"]`, for the
+      query string. Values that are `nil` or empty are left out.
     * `class` — additional CSS classes
   """
   attr(:page_name, :string, required: true)
   attr(:prefix, :string, default: "/")
+  attr(:params, :list, default: [])
   attr(:class, :string, default: "")
 
   def export_button(assigns) do
     ~H"""
     <div class={["export-dropdown", @class]}>
-      <a href={"#{export_prefix(@prefix)}/export/#{@page_name}/csv"} class="export-btn" download>
+      <a href={export_href(@prefix, @page_name, "csv", @params)} class="export-btn" download>
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
           <polyline points="7 10 12 15 17 10"/>
@@ -310,7 +323,7 @@ defmodule Monitorex.Components.Core do
         </svg>
         CSV
       </a>
-      <a href={"#{export_prefix(@prefix)}/export/#{@page_name}/json"} class="export-btn" download>
+      <a href={export_href(@prefix, @page_name, "json", @params)} class="export-btn" download>
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
           <polyline points="7 10 12 15 17 10"/>
@@ -343,6 +356,15 @@ defmodule Monitorex.Components.Core do
       <%= @label %>
     </a>
     """
+  end
+
+  defp export_href(prefix, page_name, format, params) do
+    path = "#{export_prefix(prefix)}/export/#{page_name}/#{format}"
+
+    case Enum.reject(params, fn {_name, value} -> value in [nil, ""] end) do
+      [] -> path
+      params -> path <> "?" <> URI.encode_query(params)
+    end
   end
 
   defp export_prefix(prefix) when prefix in ["", "/", nil], do: ""

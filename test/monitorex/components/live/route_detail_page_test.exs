@@ -128,7 +128,7 @@ defmodule Monitorex.Components.Live.RouteDetailPageTest do
 
       assert_received {:navigate, url}
       assert url =~ "recent_page=3"
-      assert url =~ "host=GET:/test"
+      assert url =~ "host=GET%3A%2Ftest"
     end
   end
 end

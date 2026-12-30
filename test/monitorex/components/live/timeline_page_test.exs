@@ -303,7 +303,7 @@ defmodule Monitorex.Components.Live.TimelinePageTest do
       assert {:noreply, _socket} =
                TimelinePage.handle_event("search", %{"search" => "users"}, socket)
 
-      assert_received {:navigate, url}
+      assert_received {:patch, url}
       assert url =~ "search=users"
     end
 

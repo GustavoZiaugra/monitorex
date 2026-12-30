@@ -10,7 +10,15 @@ defmodule Monitorex.Components.Live.OutboundRecentPage do
   Sort/filter/page state persisted in URL query params.
   """
   use Phoenix.LiveComponent
-  import Monitorex.Components.Live.Helpers, only: [format_timestamp: 1, status_chip_class: 2]
+
+  import Monitorex.Components.Live.Helpers,
+    only: [
+      format_timestamp: 1,
+      page_number: 2,
+      page_query: 2,
+      parse_status_class: 1,
+      status_chip_class: 2
+    ]
 
   alias Monitorex.ClusterPage
   alias Monitorex.Components.Core
@@ -22,17 +30,7 @@ defmodule Monitorex.Components.Live.OutboundRecentPage do
     mount_prefix = assigns[:mount_prefix] || "/"
     host = assigns[:host]
     status_class = parse_status_class(assigns[:status_class])
-    page = max(1, assigns[:page] || 1)
     page_size = assigns[:page_size] || @page_size
-    offset = (page - 1) * page_size
-
-    events =
-      ClusterPage.list_recent_outbound(
-        host: host,
-        status_class: status_class,
-        limit: page_size,
-        offset: offset
-      )
 
     total_count =
       ClusterPage.count_recent_outbound(
@@ -40,8 +38,18 @@ defmodule Monitorex.Components.Live.OutboundRecentPage do
         status_class: status_class
       )
 
-    rows = Enum.map(events, &build_row/1)
     total_pages = max(1, ceil(total_count / page_size))
+    page = page_number(assigns[:recent_page], total_pages)
+
+    events =
+      ClusterPage.list_recent_outbound(
+        host: host,
+        status_class: status_class,
+        limit: page_size,
+        offset: (page - 1) * page_size
+      )
+
+    rows = Enum.map(events, &build_row/1)
 
     show_node_column? = ClusterPage.cluster_enabled?()
 
@@ -63,24 +71,19 @@ defmodule Monitorex.Components.Live.OutboundRecentPage do
 
   @impl true
   def handle_event("filter_status_class", %{"status_class" => value}, socket) do
-    base = base_filter_url(socket, value)
-    send(self(), {:navigate, base})
+    send(self(), {:navigate, filter_url(socket, status_class: value)})
     {:noreply, socket}
   end
 
   @impl true
   def handle_event("filter_host", %{"host" => value}, socket) do
-    base = base_filter_url(socket, nil)
-    parts = if value != "", do: "&host=#{value}", else: ""
-    send(self(), {:navigate, base <> parts})
+    send(self(), {:patch, filter_url(socket, host: value)})
     {:noreply, socket}
   end
 
   @impl true
   def handle_event("go_page", %{"page" => page_str}, socket) do
-    page = String.to_integer(page_str)
-    base = base_filter_url(socket, nil)
-    send(self(), {:navigate, base <> "&page=#{page}"})
+    send(self(), {:navigate, filter_url(socket, recent_page: page_str)})
     {:noreply, socket}
   end
 
@@ -89,7 +92,7 @@ defmodule Monitorex.Components.Live.OutboundRecentPage do
     ~H"""
     <div class="outbound-recent">
     <Core.page_header title="Recent Outbound Requests" subtitle="Live feed of outgoing HTTP requests">
-        <Core.export_button page_name="outbound_recent" prefix={@mount_prefix} />
+        <Core.export_button page_name="outbound_recent" prefix={@mount_prefix} params={[host: @filter_host, status_class: @filter_status_class]} />
         </Core.page_header>
 
       <div class="filters">
@@ -102,10 +105,12 @@ defmodule Monitorex.Components.Live.OutboundRecentPage do
           <span :if={@filter_status_class != ""} class="filter-chip" phx-click="filter_status_class" phx-value-status_class="" phx-target={@myself}>Clear</span>
         </label>
 
-        <label class="filter-label">
-          Host:
-          <input type="text" class="filter-input" name="host" value={@filter_host} phx-change="filter_host" phx-target={@myself} phx-debounce="300" placeholder="Filter by host..." />
-        </label>
+        <form id="filter-host-form" phx-change="filter_host" phx-submit="filter_host" phx-target={@myself} phx-auto-recover="ignore">
+          <label class="filter-label">
+            Host:
+            <input type="text" class="filter-input" name="host" value={@filter_host} phx-debounce="300" placeholder="Filter by host..." />
+          </label>
+        </form>
       </div>
 
       <div class="recent-table">
@@ -143,24 +148,14 @@ defmodule Monitorex.Components.Live.OutboundRecentPage do
     """
   end
 
-  defp base_filter_url(socket, status_class_override) do
-    sc =
-      if status_class_override != nil,
-        do: status_class_override,
-        else: socket.assigns.filter_status_class
+  # The current filters with the given changes. A changed filter starts at page 1.
+  defp filter_url(socket, changes) do
+    %{filter_host: host, filter_status_class: status_class} = socket.assigns
 
-    host = socket.assigns.filter_host
-
-    params =
-      %{
-        "page" => "outbound_recent"
-      }
-      |> then(fn p -> if sc != "", do: Map.put(p, "status_class", sc), else: p end)
-      |> then(fn p -> if host != "", do: Map.put(p, "host", host), else: p end)
-
-    query = Enum.map_join(params, "&", fn {k, v} -> "#{k}=#{URI.encode(v)}" end)
-
-    "?" <> query
+    page_query(
+      "outbound_recent",
+      Keyword.merge([host: host, status_class: status_class], changes)
+    )
   end
 
   defp build_row(event) do
@@ -186,18 +181,4 @@ defmodule Monitorex.Components.Live.OutboundRecentPage do
   defp format_duration(nil), do: "-"
   defp format_duration(n) when is_number(n), do: "#{Float.round(n, 2)}ms"
   defp format_duration(_), do: "-"
-
-  defp parse_status_class(nil), do: nil
-
-  defp parse_status_class(str) when is_binary(str) do
-    case str do
-      "2xx" -> :success
-      "3xx" -> :redirect
-      "4xx" -> :client_error
-      "5xx" -> :server_error
-      _ -> nil
-    end
-  end
-
-  defp parse_status_class(atom) when is_atom(atom), do: atom
 end

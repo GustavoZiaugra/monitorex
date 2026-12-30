@@ -136,7 +136,7 @@ defmodule Monitorex.Components.Live.InboundRecentPageTest do
                InboundRecentPage.handle_event("filter_route", %{"route" => "GET:/api"}, socket)
 
       assert_received {:navigate, url}
-      assert url =~ "route=GET:/api"
+      assert url =~ "route=GET%3A%2Fapi"
     end
 
     test "go_page sends navigation with page number" do
