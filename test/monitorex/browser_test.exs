@@ -389,6 +389,12 @@ defmodule Monitorex.BrowserTest do
     end
   end
 
+  test "a link with invalid UTF-8 opens its page", %{port: port} do
+    for path <- ~w(/monitoring/host/%FF /monitoring/route/GET%3A%2F%FF%FE /monitoring/%FF) do
+      assert {^path, {:ok, _view}} = {path, join(port, path)}
+    end
+  end
+
   defp wait_until(fun, attempts \\ 200) do
     cond do
       fun.() -> true

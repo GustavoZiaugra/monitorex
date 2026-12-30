@@ -20,6 +20,7 @@ defmodule Monitorex.DashboardLive do
   use Phoenix.LiveView
 
   alias Monitorex.Components.Live
+  alias Monitorex.Event
 
   @pages %{
     "outbound" => Live.OutboundOverviewPage,
@@ -137,8 +138,9 @@ defmodule Monitorex.DashboardLive do
     end
   end
 
+  # Plug checks the query string for invalid UTF-8, but not the path
   defp atomize_keys(map) do
-    Map.new(map, fn {k, v} -> {String.to_existing_atom(k), v} end)
+    Map.new(map, fn {k, v} -> {String.to_existing_atom(k), Event.valid_utf8(v)} end)
   end
 
   defp put_read_only(page_assigns, %{assigns: %{read_only: true}}) do
