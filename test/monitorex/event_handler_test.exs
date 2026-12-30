@@ -525,7 +525,8 @@ defmodule Monitorex.EventHandlerTest do
       assert event.direction == :outbound
       assert event.method == "GET"
       assert event.host == "jsonplaceholder.typicode.com"
-      assert event.path == "/posts/1"
+      assert event.path == "/posts/:id"
+      assert event.full_url =~ "/posts/1"
       assert event.status == 200
       assert event.status_class == :success
       assert event.request_headers == [{"accept", "application/json"}]

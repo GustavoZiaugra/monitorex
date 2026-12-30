@@ -22,7 +22,21 @@ defmodule Monitorex.EventHandler do
   Credentials are removed from the URL via `URLRedactor.redact/1`, and it is
   normalised via `UrlNormalizer.normalize/1`.
 
+  The request headers and body come from the start event, see
+  `handle_tesla_start_event/4`. A request that failed without a response counts
+  as an error.
+
+  With `config :monitorex, :clients, [:tesla, :finch]`, this returns `nil` when
+  `handle_finch_event/4` has already recorded the request.
+
   ## Telemetry metadata shape
+
+      %{
+        env: %Tesla.Env{},
+        error: reason
+      }
+
+  or, in old versions of Tesla:
 
       %{
         url:  %URI{},
@@ -41,96 +55,183 @@ defmodule Monitorex.EventHandler do
           config :: keyword()
         ) :: Event.t() | nil
   def handle_tesla_event([:tesla, :request, :stop], measurements, metadata, _config) do
+    call = pop_tesla_call()
+    error = metadata[:error] && tesla_error_text(metadata[:error])
+
     # Support both legacy Tesla telemetry (flat keys) and modern Tesla (env struct)
-    {url_str, method, status, req_headers, resp_headers, ts, pid} =
+    {url, method, status, req_headers, resp_headers, resp_body} =
       case metadata do
         %{env: %{url: url, method: m, status: s} = env} ->
-          url_str = url_to_string(url)
-
-          {url_str, Event.normalize_method(m), s, redact_headers_from_metadata(env.headers || []),
-           redact_headers_from_metadata(env.headers || []),
-           metadata[:monotonic_time] || measurements[:monotonic_time] || System.monotonic_time(),
-           metadata[:pid] || self()}
+          # The env is the response, or the request when there was no response
+          if error,
+            do: {url, m, nil, call[:headers] || env.headers, nil, nil},
+            else: {url, m, s, call[:headers], env.headers || [], Map.get(env, :body)}
 
         %{url: url, method: m, status: s} ->
-          url_str = url_to_string(url)
-
-          {url_str, Event.normalize_method(m), s,
-           redact_headers_from_metadata(metadata[:req_headers]),
-           redact_headers_from_metadata(metadata[:resp_headers]),
-           metadata[:monotonic_time] || measurements[:monotonic_time] || System.monotonic_time(),
-           metadata[:pid] || self()}
+          {url, m, s, metadata[:req_headers], metadata[:resp_headers], nil}
       end
 
-    normalized_url = UrlNormalizer.normalize(url_str)
+    normalized_url = url |> url_to_string() |> UrlNormalizer.normalize()
     %URI{host: host, path: path} = URI.parse(normalized_url)
+    metadata = put_bodies(metadata, call[:body], resp_body)
 
-    tag_slow_request(
-      %Event{
-        source: :tesla,
-        direction: :outbound,
-        method: method,
-        host: host,
-        path: path,
-        full_url: normalized_url,
-        status: status,
-        status_class: Event.classify_status(status || 0),
-        duration_ms: Event.duration_ms(measurements.duration),
-        timestamp: System.system_time(:microsecond),
-        dedup_key: {pid, ts},
-        request_headers: req_headers,
-        response_headers: resp_headers,
-        request_body: maybe_store_body(metadata[:request_body], :request),
-        response_body: maybe_store_body(metadata[:response_body], :response)
-      },
-      metadata
-    )
+    %Event{
+      source: :tesla,
+      direction: :outbound,
+      method: Event.normalize_method(method),
+      host: host,
+      path: path,
+      full_url: normalized_url,
+      status: status,
+      status_class: if(error, do: :server_error, else: Event.classify_status(status || 0)),
+      duration_ms: Event.duration_ms(measurements.duration),
+      timestamp: System.system_time(:microsecond),
+      dedup_key: dedup_key(measurements, metadata),
+      error: error,
+      request_headers: redact_headers_from_metadata(req_headers),
+      response_headers: redact_headers_from_metadata(resp_headers),
+      request_body: maybe_store_body(metadata[:request_body], :request),
+      response_body: maybe_store_body(metadata[:response_body], :response)
+    }
+    |> unless_recorded_by_finch(call)
+    |> tag_slow_request(metadata)
   end
 
   def handle_tesla_event([:tesla, :request, :exception], measurements, metadata, _config) do
-    {url_str, method, req_headers, ts, pid} =
+    call = pop_tesla_call()
+
+    {url_str, method, req_headers} =
       case metadata do
         %{env: %{url: url, method: m} = env} ->
-          {url_to_string(url), Event.normalize_method(m),
-           redact_headers_from_metadata(env.headers || []),
-           metadata[:monotonic_time] || measurements[:monotonic_time] || System.monotonic_time(),
-           metadata[:pid] || self()}
+          {url_to_string(url), Event.normalize_method(m), env.headers || []}
 
         %{url: url, method: m} ->
-          {url_to_string(url), Event.normalize_method(m),
-           redact_headers_from_metadata(metadata[:req_headers]),
-           metadata[:monotonic_time] || measurements[:monotonic_time] || System.monotonic_time(),
-           metadata[:pid] || self()}
+          {url_to_string(url), Event.normalize_method(m), metadata[:req_headers]}
 
         _ ->
-          {"unknown", "UNKNOWN", [], System.monotonic_time(), self()}
+          {"unknown", "UNKNOWN", []}
       end
 
     normalized_url = if url_str != "unknown", do: UrlNormalizer.normalize(url_str), else: url_str
+    metadata = put_bodies(metadata, call[:body], nil)
 
-    tag_slow_request(
-      %Event{
-        source: :tesla,
-        direction: :outbound,
-        method: method,
-        host: URI.parse(normalized_url).host,
-        path: URI.parse(normalized_url).path,
-        full_url: normalized_url,
-        status: nil,
-        status_class: :server_error,
-        duration_ms: Event.duration_ms(measurements.duration),
-        timestamp: System.system_time(:microsecond),
-        dedup_key: {pid, ts},
-        error: error_text(metadata[:reason] || metadata[:kind] || "Tesla exception"),
-        request_headers: req_headers,
-        response_headers: nil
-      },
-      metadata
-    )
+    %Event{
+      source: :tesla,
+      direction: :outbound,
+      method: method,
+      host: URI.parse(normalized_url).host,
+      path: URI.parse(normalized_url).path,
+      full_url: normalized_url,
+      status: nil,
+      status_class: :server_error,
+      duration_ms: Event.duration_ms(measurements.duration),
+      timestamp: System.system_time(:microsecond),
+      dedup_key: dedup_key(measurements, metadata),
+      error: error_text(metadata[:reason] || metadata[:kind] || "Tesla exception"),
+      request_headers: redact_headers_from_metadata(req_headers),
+      response_headers: nil,
+      request_body: maybe_store_body(metadata[:request_body], :request)
+    }
+    |> unless_recorded_by_finch(call)
+    |> tag_slow_request(metadata)
   end
 
   # Catch-all for unexpected Tesla telemetry events
   def handle_tesla_event(_event_name, _measurements, _metadata, _config), do: nil
+
+  @doc """
+  Remembers a Tesla request that starts, in the calling process.
+
+  The stop event only has the response, so the request headers and body are kept
+  from here. `handle_finch_event/4` notes the hosts of the Finch requests that
+  are made until the stop event, so that a request of Tesla on Finch is recorded
+  once.
+  """
+  def handle_tesla_start_event([:tesla, :request, :start], _measurements, metadata, _config) do
+    env = metadata[:env] || %{}
+
+    call = %{
+      url: Map.get(env, :url),
+      method: Map.get(env, :method),
+      headers: Map.get(env, :headers) || [],
+      body: Map.get(env, :body),
+      finch_hosts: []
+    }
+
+    # A middleware can make Tesla requests of its own
+    Process.put(:monitorex_tesla_calls, [call | Process.get(:monitorex_tesla_calls, [])])
+    :ok
+  end
+
+  def handle_tesla_start_event(_event_name, _measurements, _metadata, _config), do: :ok
+
+  defp pop_tesla_call do
+    case Process.get(:monitorex_tesla_calls, []) do
+      [] ->
+        nil
+
+      [call] ->
+        Process.delete(:monitorex_tesla_calls)
+        call
+
+      [call | outer] ->
+        Process.put(:monitorex_tesla_calls, outer)
+        call
+    end
+  end
+
+  # ── Tesla on Finch ──
+  #
+  # The Finch event is the one that is kept: it comes first, and has the complete
+  # URL and headers. Tesla reports the URL without the parts that a middleware adds
+  # later if the request fails, so its host can be missing.
+
+  defp unless_recorded_by_finch(event, %{finch_hosts: [_ | _] = hosts}) do
+    if dedup_clients?() and (is_nil(event.host) or event.host in hosts), do: nil, else: event
+  end
+
+  defp unless_recorded_by_finch(event, _call), do: event
+
+  defp note_finch_host(%Event{host: host} = event) do
+    with [call | outer] <- Process.get(:monitorex_tesla_calls, []) do
+      call = %{call | finch_hosts: [host | call.finch_hosts]}
+      Process.put(:monitorex_tesla_calls, [call | outer])
+    end
+
+    event
+  end
+
+  # With `response: :stream`, Tesla runs Finch in a task and returns before the task
+  # has finished, so here the Tesla event is the one that is kept.
+  defp streamed_by_tesla?(%{method: method, host: host, path: path}) do
+    with true <- dedup_clients?(),
+         [caller | _] when is_pid(caller) <- Process.get(:"$callers"),
+         %{url: url} = call when not is_nil(url) <- tesla_call_of(caller) do
+      uri = url |> url_to_string() |> URI.parse()
+
+      Event.normalize_method(call.method) == Event.normalize_method(method) and
+        uri.host in [nil, host] and String.ends_with?(path || "", uri.path || "")
+    else
+      _ -> false
+    end
+  end
+
+  defp streamed_by_tesla?(_request), do: false
+
+  defp tesla_call_of(pid) do
+    case :erlang.process_info(pid, {:dictionary, :monitorex_tesla_calls}) do
+      {{:dictionary, :monitorex_tesla_calls}, [call | _]} -> call
+      _ -> nil
+    end
+  rescue
+    # The process is on another node, or OTP is older than 26.2
+    ArgumentError -> nil
+  end
+
+  defp dedup_clients? do
+    clients = Application.get_env(:monitorex, :clients, [])
+    :tesla in clients and :finch in clients
+  end
 
   @doc """
   Handles a Finch telemetry event (`[:finch, :request, :stop]`).
@@ -157,110 +258,18 @@ defmodule Monitorex.EventHandler do
           metadata :: map(),
           config :: keyword()
         ) :: Event.t() | nil
-  def handle_finch_event([:finch, :request, :stop], measurements, metadata, _config) do
+  def handle_finch_event([:finch, :request, name], measurements, metadata, _config)
+      when name in [:stop, :exception] do
     release_finch_sync_marker()
+    received = Process.delete(:monitorex_finch_response)
 
-    {url_str, method, host, path, req_headers, status} =
-      case metadata do
-        %{request: %{method: m} = req} ->
-          # New Finch telemetry format (Finch.Request struct)
-          url = build_finch_url(req)
-
-          {url, Event.normalize_method(m), req.host, URI.parse(url).path,
-           redact_headers_from_metadata(req.headers || []), extract_finch_status(metadata)}
-
-        %{url: url, method: m, status: s} ->
-          # Legacy Finch telemetry format
-          url_str = url_to_string(url)
-          uri = URI.parse(url_str)
-
-          {url_str, Event.normalize_method(m), Event.extract_host(url), uri.path,
-           redact_headers_from_metadata(metadata[:req_headers] || []), s}
-      end
-
-    resp_headers =
-      redact_headers_from_metadata(
-        extract_finch_response(metadata, :headers) || metadata[:resp_headers] || []
-      )
-
-    req_body = extract_finch_request_body(metadata) || metadata[:request_body]
-    resp_body = extract_finch_response(metadata, :body) || metadata[:response_body]
-    error = finch_error(metadata)
-
-    ts = metadata[:monotonic_time] || measurements[:monotonic_time] || System.monotonic_time()
-    pid = metadata[:pid] || self()
-
-    tag_slow_request(
-      %Event{
-        source: :finch,
-        direction: :outbound,
-        method: method,
-        host: host,
-        path: path,
-        full_url: URLRedactor.redact(url_str),
-        status: status,
-        status_class: if(error, do: :server_error, else: Event.classify_status(status || 0)),
-        duration_ms: Event.duration_ms(measurements.duration),
-        timestamp: System.system_time(:microsecond),
-        dedup_key: {pid, ts},
-        request_headers: req_headers,
-        response_headers: resp_headers,
-        request_body: maybe_store_body(req_body, :request),
-        response_body: maybe_store_body(resp_body, :response),
-        error: error
-      },
-      metadata
-    )
-  end
-
-  def handle_finch_event([:finch, :request, :exception], measurements, metadata, _config) do
-    release_finch_sync_marker()
-
-    ts = metadata[:monotonic_time] || measurements[:monotonic_time] || System.monotonic_time()
-    pid = metadata[:pid] || self()
-
-    case metadata do
-      %{request: request} ->
-        url_str = build_finch_url(request)
-
-        tag_slow_request(
-          %Event{
-            source: :finch,
-            direction: :outbound,
-            method: Event.normalize_method(request.method),
-            host: request.host,
-            path: URI.parse(url_str).path,
-            full_url: URLRedactor.redact(url_str),
-            status: nil,
-            status_class: :server_error,
-            duration_ms: Event.duration_ms(measurements.duration),
-            timestamp: System.system_time(:microsecond),
-            dedup_key: {pid, ts},
-            error: error_text(metadata[:reason] || metadata[:result] || "Finch exception"),
-            request_headers: redact_headers_from_metadata(request.headers || []),
-            response_headers: nil
-          },
-          metadata
-        )
-
-      _ ->
-        %Event{
-          source: :finch,
-          direction: :outbound,
-          method: nil,
-          host: nil,
-          path: nil,
-          full_url: "unknown",
-          status: nil,
-          status_class: :server_error,
-          duration_ms: Event.duration_ms(measurements.duration),
-          timestamp: System.system_time(:microsecond),
-          dedup_key: {pid, ts},
-          error: "Finch exception",
-          request_headers: [],
-          response_headers: nil,
-          slow: false
-        }
+    if Process.delete(:monitorex_finch_streamed_by_tesla) do
+      nil
+    else
+      name
+      |> build_finch_event(measurements, metadata, received)
+      |> note_finch_host()
+      |> tag_slow_request(metadata)
     end
   end
 
@@ -275,8 +284,14 @@ defmodule Monitorex.EventHandler do
   `[:finch, :recv, :stop]` handler distinguish synchronous HTTP/1 requests
   (already handled by `handle_finch_event/4`) from async ones.
   """
-  def handle_finch_start_event([:finch, :request, :start], _measurements, _metadata, _config) do
+  def handle_finch_start_event([:finch, :request, :start], _measurements, metadata, _config) do
     Process.put(:monitorex_finch_sync, Process.get(:monitorex_finch_sync, 0) + 1)
+    # The response of an earlier request
+    Process.delete(:monitorex_finch_response)
+
+    if streamed_by_tesla?(metadata[:request]),
+      do: Process.put(:monitorex_finch_streamed_by_tesla, true)
+
     :ok
   end
 
@@ -289,10 +304,15 @@ defmodule Monitorex.EventHandler do
   HTTP/1 receive stops include `:idle_time` in their measurements; HTTP/2
   stops do not. HTTP/2 async requests remain outside this path because Finch
   does not emit a request-level start event for them.
+
+  For synchronous HTTP/1 requests, the status and the headers are kept for
+  `handle_finch_event/4`: with `Finch.stream/5`, the caller decides what the
+  result looks like.
   """
   def handle_finch_recv_event([:finch, :recv, :stop], measurements, metadata, _config) do
     if async_finch_stop?(measurements, metadata),
-      do: build_finch_recv_event(measurements, metadata)
+      do: build_finch_recv_event(measurements, metadata),
+      else: keep_finch_response(metadata)
   end
 
   def handle_finch_recv_event([:finch, :recv, :exception], measurements, metadata, _config) do
@@ -316,6 +336,17 @@ defmodule Monitorex.EventHandler do
   end
 
   def handle_finch_phase_event(_event_name, _measurements, _metadata, _config), do: :ok
+
+  defp keep_finch_response(%{status: status} = metadata) when is_integer(status) do
+    if Process.get(:monitorex_finch_sync, 0) > 0 do
+      response = %{status: status, headers: metadata[:headers] || []}
+      Process.put(:monitorex_finch_response, response)
+    end
+
+    nil
+  end
+
+  defp keep_finch_response(_metadata), do: nil
 
   defp async_finch_stop?(measurements, metadata) do
     Process.get(:monitorex_finch_sync, 0) == 0 and
@@ -345,6 +376,82 @@ defmodule Monitorex.EventHandler do
     end
   end
 
+  defp build_finch_event(:stop, measurements, metadata, received) do
+    {url_str, method, host, req_headers, result_status} =
+      case metadata do
+        %{request: %{method: m} = req} ->
+          # New Finch telemetry format (Finch.Request struct)
+          {build_finch_url(req), m, req.host, req.headers, extract_finch_status(metadata)}
+
+        %{url: url, method: m, status: s} ->
+          # Legacy Finch telemetry format
+          {url_to_string(url), m, Event.extract_host(url), metadata[:req_headers], s}
+      end
+
+    error = finch_error(metadata)
+    # What Finch received is more reliable than the result, which can be any
+    # accumulator of the caller
+    received = if is_nil(error) && received, do: received, else: %{}
+
+    resp_headers =
+      received[:headers] || extract_finch_response(metadata, :headers) || metadata[:resp_headers]
+
+    req_body = extract_finch_request_body(metadata) || metadata[:request_body]
+    resp_body = extract_finch_response(metadata, :body) || metadata[:response_body]
+    status = received[:status] || result_status
+
+    %Event{
+      source: :finch,
+      direction: :outbound,
+      method: Event.normalize_method(method),
+      host: host,
+      path: normalized_path(url_str),
+      full_url: URLRedactor.redact(url_str),
+      status: status,
+      status_class: if(error, do: :server_error, else: Event.classify_status(status || 0)),
+      duration_ms: Event.duration_ms(measurements.duration),
+      timestamp: System.system_time(:microsecond),
+      dedup_key: dedup_key(measurements, metadata),
+      request_headers: redact_headers_from_metadata(req_headers || []),
+      response_headers: redact_headers_from_metadata(resp_headers || []),
+      request_body: maybe_store_body(req_body, :request),
+      response_body: maybe_store_body(resp_body, :response),
+      error: error
+    }
+  end
+
+  defp build_finch_event(:exception, measurements, metadata, _received) do
+    event = %Event{
+      source: :finch,
+      direction: :outbound,
+      full_url: "unknown",
+      status_class: :server_error,
+      duration_ms: Event.duration_ms(measurements.duration),
+      timestamp: System.system_time(:microsecond),
+      dedup_key: dedup_key(measurements, metadata),
+      error: "Finch exception",
+      request_headers: []
+    }
+
+    case metadata do
+      %{request: request} ->
+        url_str = build_finch_url(request)
+
+        %{
+          event
+          | method: Event.normalize_method(request.method),
+            host: request.host,
+            path: normalized_path(url_str),
+            full_url: URLRedactor.redact(url_str),
+            error: error_text(metadata[:reason] || metadata[:result] || "Finch exception"),
+            request_headers: redact_headers_from_metadata(request.headers || [])
+        }
+
+      _ ->
+        event
+    end
+  end
+
   defp finch_error(metadata) do
     case metadata[:result] do
       {:error, reason, _acc} -> error_text(reason)
@@ -369,7 +476,7 @@ defmodule Monitorex.EventHandler do
             direction: :outbound,
             method: Event.normalize_method(method),
             host: host,
-            path: url_str && URI.parse(url_str).path,
+            path: normalized_path(url_str),
             full_url: url_str && URLRedactor.redact(url_str),
             status: status,
             status_class: if(error, do: :server_error, else: Event.classify_status(status || 0)),
@@ -404,7 +511,7 @@ defmodule Monitorex.EventHandler do
             direction: :outbound,
             method: Event.normalize_method(method),
             host: host,
-            path: url_str && URI.parse(url_str).path,
+            path: normalized_path(url_str),
             full_url: (url_str && URLRedactor.redact(url_str)) || "unknown",
             status: nil,
             status_class: :server_error,
@@ -437,11 +544,13 @@ defmodule Monitorex.EventHandler do
         status
 
       _ ->
+        # A status that is not an integer comes from an accumulator of the caller
         case metadata[:result] do
           {:ok, {_req, {status, _headers, _body, _trailers}}} when is_integer(status) -> status
           {:ok, {status, _headers, _body, _trailers}} when is_integer(status) -> status
-          {:ok, {_req, %{status: status}}} -> status
-          {:ok, %{status: status}} -> status
+          {:ok, {_req, {_collector, %{status: status}}}} when is_integer(status) -> status
+          {:ok, {_req, %{status: status}}} when is_integer(status) -> status
+          {:ok, %{status: status}} when is_integer(status) -> status
           _ -> metadata[:status]
         end
     end
@@ -450,7 +559,9 @@ defmodule Monitorex.EventHandler do
   # Finch telemetry carries the response as either `metadata[:response]`
   # (a `%Finch.Response{}` struct), `metadata[:result]` (`{:ok, response}` /
   # `{:error, reason}`), or — for the Req adapter — `{:ok, {req, {status,
-  # headers, body, trailers}}}`. Extract a field from whichever is present.
+  # headers, body, trailers}}}`, `{:ok, {req, response}}` with `into: fun`, and
+  # `{:ok, {req, {collector, response}}}` with `into: collectable`. Extract a field
+  # from whichever is present.
   defp extract_finch_response(metadata, field) do
     case metadata[:response] do
       %{} = resp -> Map.get(resp, field)
@@ -468,6 +579,10 @@ defmodule Monitorex.EventHandler do
             :headers -> headers
             :body -> body
           end
+
+        # The body went into the collectable
+        {:ok, {_req, {_collector, %{status: _} = resp}}} ->
+          if field == :headers, do: Map.get(resp, :headers)
 
         {:ok, {_req, %{} = resp}} ->
           Map.get(resp, field)
@@ -518,7 +633,6 @@ defmodule Monitorex.EventHandler do
     method = Event.normalize_method(metadata.method)
     uri = URI.parse(url_str)
     host = uri.host
-    path = uri.path
 
     resp_headers = redact_headers_from_metadata(metadata[:resp_headers] || [])
 
@@ -530,7 +644,7 @@ defmodule Monitorex.EventHandler do
         direction: :outbound,
         method: method,
         host: host,
-        path: path,
+        path: normalized_path(url_str),
         full_url: normalized_url,
         status: metadata.status,
         status_class: Event.classify_status(metadata.status || 0),
@@ -553,7 +667,7 @@ defmodule Monitorex.EventHandler do
         direction: :outbound,
         method: method,
         host: uri.host,
-        path: uri.path,
+        path: normalized_path(url_str),
         full_url: url_str,
         status: nil,
         status_class: :server_error,
@@ -635,20 +749,40 @@ defmodule Monitorex.EventHandler do
 
   # ── private helpers ──
 
+  defp dedup_key(measurements, metadata) do
+    ts = metadata[:monotonic_time] || measurements[:monotonic_time] || System.monotonic_time()
+    {metadata[:pid] || self(), ts}
+  end
+
+  defp put_bodies(metadata, request_body, response_body) do
+    Map.merge(%{request_body: request_body, response_body: response_body}, metadata)
+  end
+
+  # The key of the endpoint in the statistics. The full URL keeps the real path.
+  defp normalized_path(nil), do: nil
+  defp normalized_path(url), do: url |> UrlNormalizer.normalize() |> URI.parse() |> Map.get(:path)
+
   defp redact_headers_from_metadata(nil), do: nil
-  defp redact_headers_from_metadata([]), do: []
 
-  defp redact_headers_from_metadata(headers) when is_list(headers) do
-    headers |> HeaderRedactor.redact_headers() |> redact_header_urls()
-  end
-
-  defp redact_headers_from_metadata(headers) when is_map(headers) do
+  defp redact_headers_from_metadata(headers) when is_list(headers) or is_map(headers) do
     headers
-    |> Enum.flat_map(fn {name, values} when is_list(values) ->
-      Enum.map(values, &{name, &1})
-    end)
-    |> redact_headers_from_metadata()
+    |> Enum.flat_map(&header_values/1)
+    |> HeaderRedactor.redact_headers()
+    |> redact_header_urls()
   end
+
+  defp redact_headers_from_metadata(_not_headers), do: []
+
+  # The result of `Finch.stream/5` is an accumulator of the caller, which can have
+  # anything under the key `:headers`
+  defp header_values({name, values}) when (is_binary(name) or is_atom(name)) and is_list(values),
+    do: for(value <- values, is_binary(value), do: {name, value})
+
+  defp header_values({name, value})
+       when (is_binary(name) or is_atom(name)) and (is_binary(value) or is_number(value)),
+       do: [{name, to_string(value)}]
+
+  defp header_values(_not_a_header), do: []
 
   # Headers such as `location` and `referer` hold URLs
   defp redact_header_urls(headers) do
@@ -659,22 +793,40 @@ defmodule Monitorex.EventHandler do
     end)
   end
 
-  defp maybe_store_body(body, _direction) when is_nil(body), do: nil
+  defp maybe_store_body(nil, _direction), do: nil
 
-  defp maybe_store_body(body, direction) when not is_binary(body) do
-    maybe_store_body(to_binary(body), direction)
+  defp maybe_store_body(body, direction) do
+    if store_body?(direction), do: to_binary(body), else: nil
   end
 
-  defp maybe_store_body(body, :request) do
-    if Application.get_env(:monitorex, :store_request_body, false), do: body, else: nil
+  defp store_body?(:request), do: Application.get_env(:monitorex, :store_request_body, false)
+  defp store_body?(:response), do: Application.get_env(:monitorex, :store_response_body, false)
+
+  defp to_binary(body) when is_binary(body), do: body
+
+  defp to_binary(body) when is_list(body) do
+    IO.iodata_to_binary(body)
+  rescue
+    # A list of decoded items
+    ArgumentError -> nil
   end
 
-  defp maybe_store_body(body, :response) do
-    if Application.get_env(:monitorex, :store_response_body, false), do: body, else: nil
-  end
-
-  defp to_binary(body) when is_list(body), do: IO.iodata_to_binary(body)
   defp to_binary(_), do: nil
+
+  # The error of a middleware can hold the request or the response, so only names and
+  # simple values are kept
+  defp tesla_error_text(%{__exception__: true, reason: reason} = error) when is_atom(reason),
+    do: "#{inspect(error.__struct__)}: #{inspect(reason)}"
+
+  defp tesla_error_text(%module{}), do: inspect(module)
+
+  defp tesla_error_text(error) when is_tuple(error),
+    do: "{" <> (error |> Tuple.to_list() |> Enum.map_join(", ", &tesla_error_text/1)) <> "}"
+
+  defp tesla_error_text(error) when is_atom(error) or is_binary(error) or is_number(error),
+    do: error_text(error)
+
+  defp tesla_error_text(_error), do: "Tesla error"
 
   # Errors can quote the URL of the request
   defp error_text(reason), do: reason |> inspect() |> URLRedactor.redact_text()

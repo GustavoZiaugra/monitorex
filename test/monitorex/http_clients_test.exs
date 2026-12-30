@@ -87,8 +87,7 @@ defmodule Monitorex.HttpClientsTest do
 
       assert {:ok, messages} = Finch.stream(request, __MODULE__.Finch, [], collect)
       assert {:data, "chunk"} in messages
-      # The status is not part of the telemetry when the caller owns the accumulator
-      assert [%{path: "/stream", error: nil}] = recent_outbound()
+      assert [%{path: "/stream", status: 200, error: nil}] = recent_outbound()
     end
   end
 

@@ -132,7 +132,10 @@ defmodule Monitorex.MixProject do
       {:hackney, "~> 4.14", optional: true},
       {:gen_smtp, "~> 1.2", optional: true},
       {:exqlite, "~> 0.29", optional: true},
-      {:meck, "~> 1.2", only: :test}
+      {:meck, "~> 1.2", only: :test},
+      # The event collection tests send requests through the real clients. Req is
+      # here through Igniter.
+      {:tesla, "~> 1.23", only: :test}
     ]
   end
 
