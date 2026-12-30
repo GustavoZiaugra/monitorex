@@ -8,7 +8,8 @@ defmodule Monitorex.Authentication do
   `c:Monitorex.Resolver.resolve_user/1` runs while the page is requested, with the
   `Plug.Conn` of that request. The LiveView connects later over a WebSocket, where
   there is no `Plug.Conn`, so the page carries the user to it in encrypted form.
-  `c:Monitorex.Resolver.resolve_access/1` runs on every mount.
+  `c:Monitorex.Resolver.resolve_access/1` runs on every mount, and each time that an
+  open page updates itself.
 
   If the session of your application contains a map under `"monitorex_user"`, that
   map is the user, and `resolve_user/1` is not called.
@@ -32,11 +33,22 @@ defmodule Monitorex.Authentication do
   @doc false
   def on_mount(:default, _params, session, socket) do
     user = user_from_session(session, socket)
-    socket = assign(socket, :current_user, user)
 
+    # `:current_user` can be replaced by a hook of the application
+    socket
+    |> assign(:current_user, user)
+    |> assign(:monitorex_user, user)
+    |> check_access()
+  end
+
+  @doc false
+  # Asks again for the access of the user of an open page, which shows new data
+  # without being mounted again
+  def check_access(%{assigns: %{monitorex_user: user}} = socket) do
     case resolve_access(user) do
       :all ->
-        {:cont, socket}
+        {:cont,
+         if(socket.assigns[:read_only], do: assign(socket, :read_only, false), else: socket)}
 
       :read_only ->
         {:cont, assign(socket, :read_only, true)}
@@ -45,6 +57,9 @@ defmodule Monitorex.Authentication do
         {:halt, redirect(socket, to: path)}
     end
   end
+
+  # Mounted without the hook of this module
+  def check_access(socket), do: {:cont, socket}
 
   @doc false
   # The part of the LiveView session that tells `on_mount/4` who made the request.
