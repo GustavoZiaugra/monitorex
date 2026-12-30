@@ -2,15 +2,13 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
   defmodule Monitorex.Storage.SQLiteTest do
     use ExUnit.Case, async: false
 
+    import Monitorex.StorageBackends
+
     alias Monitorex.Event
     alias Monitorex.Storage.SQLite
 
-    @db_path "/tmp/monitorex_test_#{System.system_time(:millisecond)}.db"
-
     setup do
-      # Clean up any stale DB and configure SQLite backend for this test
-      File.rm(@db_path)
-      Application.put_env(:monitorex, :sqlite_path, @db_path)
+      use_sqlite_path(Path.join(temporary_directory(), "monitorex.db"))
 
       # Ensure module is loaded (triggered by Code.ensure_loaded? guard)
       # Write a single event to trigger schema creation
@@ -29,11 +27,6 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
       }
 
       :ok = SQLite.record_event(event)
-
-      on_exit(fn ->
-        File.rm(@db_path)
-        Process.delete(:monitorex_sqlite_conn)
-      end)
 
       :ok
     end
