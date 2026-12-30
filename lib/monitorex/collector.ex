@@ -17,6 +17,7 @@ defmodule Monitorex.Collector do
   alias Monitorex.Alerts
   alias Monitorex.Collector.Handlers
   alias Monitorex.Event
+  alias Monitorex.UrlNormalizer
 
   # ── ETS table names ──
 
@@ -74,12 +75,12 @@ defmodule Monitorex.Collector do
     schedule_cleanup()
     schedule_health_check()
 
-    {:ok, Map.merge(tables, %{sources: sources})}
+    {:ok, Map.merge(tables, %{sources: sources, endpoints: %{}})}
   end
 
   @impl true
   def handle_cast({:handle_event, event}, state) do
-    event = event |> Event.sanitize() |> truncate_bodies()
+    {event, state} = event |> Event.sanitize() |> truncate_bodies() |> limit_endpoints(state)
 
     # Dedup check for Tesla-over-Finch
     if event.dedup_key && state.dedup do
@@ -98,7 +99,7 @@ defmodule Monitorex.Collector do
   def handle_info(:cleanup, state) do
     perform_cleanup(state)
     schedule_cleanup()
-    {:noreply, state}
+    {:noreply, %{state | endpoints: UrlNormalizer.forget_paths(state.endpoints)}}
   end
 
   @impl true
@@ -110,14 +111,8 @@ defmodule Monitorex.Collector do
 
   @impl true
   def terminate(_reason, state) do
-    :telemetry.detach({Monitorex.Collector, :tesla})
-    :telemetry.detach({Monitorex.Collector, :finch})
-    :telemetry.detach({Monitorex.Collector, :finch_start})
-    :telemetry.detach({Monitorex.Collector, :finch_recv})
-    :telemetry.detach({Monitorex.Collector, :finch_recv_exception})
-    :telemetry.detach({Monitorex.Collector, :finch_phase})
-    :telemetry.detach({Monitorex.Collector, :req})
-    :telemetry.detach({Monitorex.Collector, :phoenix})
+    for {name, _event, _handler} <- telemetry_handlers(state.sources),
+        do: :telemetry.detach({Monitorex.Collector, name})
 
     tables = [
       :monitorex_outbound_hosts,
@@ -217,98 +212,58 @@ defmodule Monitorex.Collector do
   defp req_telemetry_loaded?, do: Code.ensure_loaded?(ReqTelemetry)
 
   defp attach_telemetry_handlers(sources) do
-    if :tesla in sources do
-      :telemetry.attach(
-        {Monitorex.Collector, :tesla},
-        [:tesla, :request, :stop],
-        &Handlers.tesla/4,
-        nil
-      )
+    # Handlers that are attached already are left alone
+    for {name, event, handler} <- telemetry_handlers(sources),
+        do: :telemetry.attach({Monitorex.Collector, name}, event, handler, nil)
 
-      :telemetry.attach(
-        {Monitorex.Collector, :tesla_exception},
-        [:tesla, :request, :exception],
-        &Handlers.tesla/4,
-        nil
-      )
-    end
-
-    if :finch in sources do
-      :telemetry.attach(
-        {Monitorex.Collector, :finch},
-        [:finch, :request, :stop],
-        &Handlers.finch/4,
-        nil
-      )
-
-      :telemetry.attach(
-        {Monitorex.Collector, :finch_exception},
-        [:finch, :request, :exception],
-        &Handlers.finch/4,
-        nil
-      )
-
-      :telemetry.attach(
-        {Monitorex.Collector, :finch_start},
-        [:finch, :request, :start],
-        &Handlers.finch_start/4,
-        nil
-      )
-
-      :telemetry.attach(
-        {Monitorex.Collector, :finch_recv},
-        [:finch, :recv, :stop],
-        &Handlers.finch_recv/4,
-        nil
-      )
-
-      :telemetry.attach(
-        {Monitorex.Collector, :finch_recv_exception},
-        [:finch, :recv, :exception],
-        &Handlers.finch_recv/4,
-        nil
-      )
-
-      :telemetry.attach(
-        {Monitorex.Collector, :finch_phase},
-        [:finch, :queue, :start],
-        &Handlers.finch_phase/4,
-        nil
-      )
-    end
-
-    if :req in sources do
-      :telemetry.attach(
-        {Monitorex.Collector, :req},
-        [:req, :request, :pipeline, :stop],
-        &Handlers.req/4,
-        nil
-      )
-
-      :telemetry.attach(
-        {Monitorex.Collector, :req_exception},
-        [:req, :request, :pipeline, :error],
-        &Handlers.req/4,
-        nil
-      )
-    end
-
-    if :phoenix in sources do
-      :telemetry.attach(
-        {Monitorex.Collector, :phoenix},
-        [:phoenix, :router_dispatch, :stop],
-        &Handlers.phoenix/4,
-        nil
-      )
-
-      :telemetry.attach(
-        {Monitorex.Collector, :phoenix_exception},
-        [:phoenix, :router_dispatch, :exception],
-        &Handlers.phoenix/4,
-        nil
-      )
-    end
+    :ok
   end
+
+  defp telemetry_handlers(sources) do
+    Enum.flat_map([:tesla, :finch, :req, :phoenix], fn source ->
+      if source in sources, do: source_handlers(source), else: []
+    end)
+  end
+
+  defp source_handlers(:tesla) do
+    [
+      {:tesla_start, [:tesla, :request, :start], &Handlers.tesla_start/4},
+      {:tesla, [:tesla, :request, :stop], &Handlers.tesla/4},
+      {:tesla_exception, [:tesla, :request, :exception], &Handlers.tesla/4}
+    ]
+  end
+
+  defp source_handlers(:finch) do
+    [
+      {:finch, [:finch, :request, :stop], &Handlers.finch/4},
+      {:finch_exception, [:finch, :request, :exception], &Handlers.finch/4},
+      {:finch_start, [:finch, :request, :start], &Handlers.finch_start/4},
+      {:finch_recv, [:finch, :recv, :stop], &Handlers.finch_recv/4},
+      {:finch_recv_exception, [:finch, :recv, :exception], &Handlers.finch_recv/4},
+      {:finch_phase, [:finch, :queue, :start], &Handlers.finch_phase/4}
+    ]
+  end
+
+  defp source_handlers(:req) do
+    [
+      {:req, [:req, :request, :pipeline, :stop], &Handlers.req/4},
+      {:req_exception, [:req, :request, :pipeline, :error], &Handlers.req/4}
+    ]
+  end
+
+  defp source_handlers(:phoenix) do
+    [
+      {:phoenix, [:phoenix, :router_dispatch, :stop], &Handlers.phoenix/4},
+      {:phoenix_exception, [:phoenix, :router_dispatch, :exception], &Handlers.phoenix/4}
+    ]
+  end
+
+  defp limit_endpoints(%Event{direction: :outbound} = event, state) do
+    {path, endpoints} = UrlNormalizer.cap_path(state.endpoints, event.host, event.path)
+    {%{event | path: path}, %{state | endpoints: endpoints}}
+  end
+
+  defp limit_endpoints(event, state), do: {event, state}
 
   defp truncate_bodies(event) do
     max = Application.get_env(:monitorex, :max_body_bytes, 10_000)
@@ -353,77 +308,5 @@ defmodule Monitorex.Collector do
 
   # ── Health check ──
 
-  defp verify_handlers(state) do
-    sources = state.sources
-
-    if :tesla in sources do
-      safe_reattach(
-        {Monitorex.Collector, :tesla},
-        [:tesla, :request, :stop],
-        &Handlers.tesla/4
-      )
-    end
-
-    if :finch in sources do
-      safe_reattach(
-        {Monitorex.Collector, :finch},
-        [:finch, :request, :stop],
-        &Handlers.finch/4
-      )
-
-      safe_reattach(
-        {Monitorex.Collector, :finch_start},
-        [:finch, :request, :start],
-        &Handlers.finch_start/4
-      )
-
-      safe_reattach(
-        {Monitorex.Collector, :finch_recv},
-        [:finch, :recv, :stop],
-        &Handlers.finch_recv/4
-      )
-
-      safe_reattach(
-        {Monitorex.Collector, :finch_recv_exception},
-        [:finch, :recv, :exception],
-        &Handlers.finch_recv/4
-      )
-
-      safe_reattach(
-        {Monitorex.Collector, :finch_phase},
-        [:finch, :queue, :start],
-        &Handlers.finch_phase/4
-      )
-    end
-
-    if :req in sources do
-      safe_reattach(
-        {Monitorex.Collector, :req},
-        [:req, :request, :pipeline, :stop],
-        &Handlers.req/4
-      )
-    end
-
-    if :phoenix in sources do
-      safe_reattach(
-        {Monitorex.Collector, :phoenix},
-        [:phoenix, :router_dispatch, :stop],
-        &Handlers.phoenix/4
-      )
-    end
-  end
-
-  defp safe_reattach(handler_id, event_name, handler_fn) do
-    try do
-      :telemetry.detach(handler_id)
-    rescue
-      _ -> :ok
-    end
-
-    try do
-      :telemetry.attach(handler_id, event_name, handler_fn, nil)
-    rescue
-      _ -> :ok
-    end
-  end
+  defp verify_handlers(state), do: attach_telemetry_handlers(state.sources)
 end

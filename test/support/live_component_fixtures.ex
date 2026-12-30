@@ -46,13 +46,7 @@ defmodule Monitorex.LiveComponentFixtures do
   """
   @spec reset_ets_tables([atom()]) :: :ok
   def reset_ets_tables(tables) do
-    Enum.each(tables, fn table ->
-      try do
-        :ets.delete(table)
-      rescue
-        _ -> :ok
-      end
-    end)
+    delete_ets_tables(tables)
 
     Enum.each(tables, fn table ->
       type = Map.get(@type_map, table, :set)
@@ -61,6 +55,20 @@ defmodule Monitorex.LiveComponentFixtures do
     end)
 
     :ok
+  end
+
+  @doc """
+  Deletes the given list of ETS tables, or all Monitorex ETS storage tables.
+  """
+  @spec delete_ets_tables([atom()]) :: :ok
+  def delete_ets_tables(tables \\ @tables) do
+    Enum.each(tables, fn table ->
+      try do
+        :ets.delete(table)
+      rescue
+        _ -> :ok
+      end
+    end)
   end
 
   @doc """
