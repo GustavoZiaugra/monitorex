@@ -26,8 +26,8 @@ defmodule Monitorex.LiveComponentFixtures do
   @type_map %{
     monitorex_outbound_recent: :ordered_set,
     monitorex_inbound_recent: :ordered_set,
-    monitorex_outbound_duration_samples: :bag,
-    monitorex_inbound_duration_samples: :bag,
+    monitorex_outbound_duration_samples: :duplicate_bag,
+    monitorex_inbound_duration_samples: :duplicate_bag,
     monitorex_slow_outbound: :ordered_set,
     monitorex_slow_inbound: :ordered_set
   }

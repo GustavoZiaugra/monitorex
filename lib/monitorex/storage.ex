@@ -14,6 +14,9 @@ defmodule Monitorex.Storage do
 
       config :monitorex, :storage_backend, Monitorex.Storage.SQLite
       config :monitorex, :sqlite_path, "/var/lib/monitorex/data.db"
+
+  ETS is used when the configured backend is not available, which is the case for
+  SQLite without the `exqlite` dependency.
   """
 
   alias Monitorex.Event
@@ -22,7 +25,16 @@ defmodule Monitorex.Storage do
 
   # ── Helpers ──
 
-  defp backend do
+  @doc false
+  @spec backend() :: module()
+  def backend do
+    configured = configured_backend()
+    if Code.ensure_loaded?(configured), do: configured, else: @default_backend
+  end
+
+  @doc false
+  @spec configured_backend() :: module()
+  def configured_backend do
     Application.get_env(:monitorex, :storage_backend, @default_backend)
   end
 
@@ -39,6 +51,22 @@ defmodule Monitorex.Storage do
   """
   @spec list_endpoints_for_host(String.t()) :: [map()]
   def list_endpoints_for_host(host), do: backend().list_endpoints_for_host(host)
+
+  @doc """
+  Returns the endpoint aggregates of all hosts, each with its `:host`.
+  """
+  @spec list_endpoints() :: [map()]
+  def list_endpoints do
+    backend = backend()
+
+    if function_exported?(backend, :list_endpoints, 0) do
+      backend.list_endpoints()
+    else
+      for %{host: host} <- backend.list_hosts(),
+          endpoint <- backend.list_endpoints_for_host(host),
+          do: Map.put(endpoint, :host, host)
+    end
+  end
 
   @doc """
   Returns most recent outbound Events with optional filtering.

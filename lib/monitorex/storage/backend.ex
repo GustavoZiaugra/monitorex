@@ -20,7 +20,11 @@ defmodule Monitorex.Storage.Backend do
 
   # ── Write callbacks ──
 
-  @doc "Record a single telemetry event."
+  @doc """
+  Record a single telemetry event.
+
+  The Collector calls this for one event at a time.
+  """
   @callback record_event(Event.t()) :: :ok
 
   @doc "Prune old data (called during Collector cleanup cycle)."
@@ -28,11 +32,24 @@ defmodule Monitorex.Storage.Backend do
 
   # ── Read callbacks ──
 
-  @doc "List all host aggregates, sorted by requests descending."
+  @doc """
+  List all host aggregates, sorted by requests descending.
+
+  Alert rules and the Prometheus metrics read these, so each needs `:host`,
+  `:requests`, `:errors`, `:total_duration`, `:last_seen` (in microseconds), and
+  `:p50`, `:p95` and `:p99` (in milliseconds, or `nil`).
+  """
   @callback list_hosts() :: [map()]
 
   @doc "List endpoint aggregates for a given host."
   @callback list_endpoints_for_host(String.t()) :: [map()]
+
+  @doc """
+  List the endpoint aggregates of all hosts, each with its `:host`.
+
+  Optional. Without it, `list_endpoints_for_host/1` is called for each host.
+  """
+  @callback list_endpoints() :: [map()]
 
   @doc "List recent outbound events with optional filtering."
   @callback list_recent_outbound(keyword()) :: [Event.t()]
@@ -49,7 +66,12 @@ defmodule Monitorex.Storage.Backend do
   @doc "List consumer breakdown for a route key."
   @callback list_consumers_for_route(String.t()) :: [map()]
 
-  @doc "Fetch a specific event by timestamp."
+  @doc """
+  Fetch a specific event by the `:timestamp` that the lists return.
+
+  Two events can happen in the same microsecond, so a backend has to change the
+  timestamp of one of them.
+  """
   @callback get_event(integer()) :: Event.t() | nil
 
   @doc "Count recent outbound events matching filters."
@@ -63,4 +85,6 @@ defmodule Monitorex.Storage.Backend do
 
   @doc "List slow inbound events."
   @callback list_slow_inbound(keyword()) :: [Event.t()]
+
+  @optional_callbacks list_endpoints: 0
 end

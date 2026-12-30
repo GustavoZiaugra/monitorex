@@ -31,11 +31,11 @@ defmodule Monitorex.LiveComponentFixturesTest do
     assert :ets.info(:monitorex_outbound_hosts)[:type] == :set
     assert :ets.info(:monitorex_outbound_endpoints)[:type] == :set
     assert :ets.info(:monitorex_outbound_recent)[:type] == :ordered_set
-    assert :ets.info(:monitorex_outbound_duration_samples)[:type] == :bag
+    assert :ets.info(:monitorex_outbound_duration_samples)[:type] == :duplicate_bag
     assert :ets.info(:monitorex_inbound_routes)[:type] == :set
     assert :ets.info(:monitorex_inbound_consumers)[:type] == :set
     assert :ets.info(:monitorex_inbound_recent)[:type] == :ordered_set
-    assert :ets.info(:monitorex_inbound_duration_samples)[:type] == :bag
+    assert :ets.info(:monitorex_inbound_duration_samples)[:type] == :duplicate_bag
     assert :ets.info(:monitorex_slow_outbound)[:type] == :ordered_set
     assert :ets.info(:monitorex_slow_inbound)[:type] == :ordered_set
   end
