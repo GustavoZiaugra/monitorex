@@ -136,5 +136,24 @@ defmodule Monitorex.RouterTest do
 
       refute Monitorex.ApiPlug in plugs
     end
+
+    # The metrics are as open as the REST API, so they follow its setting
+    for {opts, path} <- [
+          {[], "/monitorex/metrics"},
+          {[api_path: "/data"], "/monitorex/metrics"},
+          {[api_path: false], nil},
+          {[api_path: nil], nil},
+          {[metrics_path: false], nil},
+          {[metrics_path: "/prom"], "/prom"},
+          {[api_path: false, metrics_path: "/prom"], "/prom"}
+        ] do
+      test "metrics route with #{inspect(opts)}" do
+        module = unquote(:"Elixir.Monitorex.TestRouterMetrics#{:erlang.phash2(opts)}")
+
+        routes = module |> build_router(unquote(opts)) |> Router.routes()
+        found = Enum.find(routes, &(&1.plug == Monitorex.MetricsPlug))
+        assert (found && found.path) == unquote(path)
+      end
+    end
   end
 end

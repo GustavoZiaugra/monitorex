@@ -3,7 +3,8 @@ defmodule Monitorex.PrometheusExporter do
   Exports Monitorex metrics in Prometheus text format (plain text, no deps).
 
   Reads from the configured storage backend, without side effects.
-  Designed for scraping by Prometheus or the Datadog agent.
+  Designed for scraping by Prometheus or the Datadog agent, see
+  `Monitorex.MetricsPlug`.
 
   ## Usage
 
@@ -29,14 +30,15 @@ defmodule Monitorex.PrometheusExporter do
 
     [
       header(),
-      "# TYPE monitorex_requests_total gauge",
+      "# HELP monitorex_requests_total Total requests by host, endpoint, route and consumer",
+      "# TYPE monitorex_requests_total counter",
       host_request_metrics(hosts),
       endpoint_request_metrics(),
       route_request_metrics(),
       consumer_request_metrics(),
       "",
       "# HELP monitorex_errors_total Total errors by host",
-      "# TYPE monitorex_errors_total gauge",
+      "# TYPE monitorex_errors_total counter",
       host_error_metrics(hosts),
       "",
       "# HELP monitorex_latency_seconds Request latency in seconds",

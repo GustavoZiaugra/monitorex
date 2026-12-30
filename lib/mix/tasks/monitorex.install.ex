@@ -168,7 +168,7 @@ if Code.ensure_loaded?(Igniter) do
           igniter,
           :monitoring,
           """
-          plug :accepts, ["html"]
+          plug :accepts, ["html", "json"]
           plug :fetch_session
           plug :fetch_live_flash
           """,

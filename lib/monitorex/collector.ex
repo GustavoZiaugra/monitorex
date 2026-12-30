@@ -69,7 +69,7 @@ defmodule Monitorex.Collector do
   @impl true
   def init(_opts) do
     # For `Monitorex.Health`, which must not wait until the Collector is idle
-    Process.put(:monitorex_started_at, System.monotonic_time())
+    Process.put(:monitorex_started_at, System.monotonic_time(:second))
     warn_on_unavailable_backend()
 
     tables = create_tables()

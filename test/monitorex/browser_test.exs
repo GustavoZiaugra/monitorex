@@ -146,6 +146,31 @@ defmodule Monitorex.BrowserTest do
 
   defp location(response), do: List.keyfind(response.headers, "location", 0)
 
+  describe "probes through the documented pipeline" do
+    test "get JSON from the health check and text from the metrics", %{port: port} do
+      record_outbound()
+
+      for accept <- ["application/json", "*/*"] do
+        response =
+          request(port, "GET", "/monitoring/monitorex/health", headers: [{"accept", accept}])
+
+        assert response.status == 200
+        assert %{"status" => "healthy"} = Jason.decode!(response.body)
+      end
+
+      metrics = get(port, "/monitoring/monitorex/metrics")
+      assert metrics.status == 200
+      assert metrics.body =~ ~s(monitorex_requests_total{host="internal.example.com")
+    end
+
+    test "the pages stay HTML", %{port: port} do
+      page = request(port, "GET", "/monitoring", headers: [{"accept", "application/json"}])
+      assert page.status == 200
+      assert {_, "text/html" <> _} = List.keyfind(page.headers, "content-type", 0)
+      assert page.body =~ "<!DOCTYPE html>"
+    end
+  end
+
   for router <- @routers do
     describe "a browser on #{inspect(router)}" do
       setup do
