@@ -246,6 +246,24 @@ defmodule Monitorex.AlertsIntegrationTest do
     end
   end
 
+  test "a mistake in the notifier settings does not stop the Collector" do
+    put_rules([Map.delete(error_rule(), :notifiers)])
+    # Not the documented keyword list
+    Application.put_env(:monitorex, :smtp, "smtp.example.com")
+    record_error("h1")
+    pid = Process.whereis(Collector)
+
+    log =
+      capture_log(fn ->
+        send(Collector, :cleanup)
+        Process.sleep(200)
+      end)
+
+    assert Process.whereis(Collector) == pid
+    assert [%{host: "h1"}] = Storage.list_hosts()
+    assert log =~ "alert evaluation failed"
+  end
+
   test "add_rule/1 and remove_rule/1 decide which rules are evaluated" do
     put_rules([error_rule(name: "configured")])
     Application.put_env(:monitorex, :alert_min_interval_seconds, 0)
