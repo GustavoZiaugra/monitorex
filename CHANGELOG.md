@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.9.3 (2026-12-29)
+
+Maintenance release. The library code is the same as in 0.9.2.
+
+### Changed
+
+- CI now also covers Elixir 1.18 and 1.19, and development uses Elixir 1.20.5
+  and OTP 29.2.1.
+- Updated `meck` to 1.3.0 (test-only).
+- Fixed a race in the Collector handler tests that made them fail now and then.
+
 ## 0.9.2 (2026-12-29)
 
 ### Security
