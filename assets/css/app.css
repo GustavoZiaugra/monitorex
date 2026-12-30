@@ -151,6 +151,8 @@ main { flex: 1; margin-left: var(--sidebar-width); padding: var(--space-xl); min
 .data-table-td { padding: 0.5rem 0.875rem; border-bottom: 1px solid var(--border-subtle); color: var(--text-primary); vertical-align: middle; }
 .data-table-td.clickable { cursor: pointer; color: var(--accent-dim); font-weight: 500; }
 .data-table-td.clickable:hover { color: var(--accent); text-decoration: underline; }
+.data-table-link { color: var(--accent); font-weight: 500; text-decoration: none; }
+.data-table-link:hover { text-decoration: underline; }
 .data-table-empty { padding: var(--space-xl); text-align: center; color: var(--text-tertiary); font-style: italic; }
 
 /* ── Section Titles ── */

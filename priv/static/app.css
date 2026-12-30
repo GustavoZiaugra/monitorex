@@ -680,6 +680,14 @@ main {
   color: var(--accent);
   text-decoration: underline;
 }
+.data-table-link {
+  color: var(--accent);
+  font-weight: 500;
+  text-decoration: none;
+}
+.data-table-link:hover {
+  text-decoration: underline;
+}
 .data-table-empty {
   padding: var(--space-xl);
   text-align: center;

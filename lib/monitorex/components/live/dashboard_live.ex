@@ -20,7 +20,7 @@ defmodule Monitorex.DashboardLive do
   use Phoenix.LiveView
 
   alias Monitorex.Components.Live
-  alias Monitorex.Event
+  alias Monitorex.Components.Live.Helpers
 
   @pages %{
     "outbound" => Live.OutboundOverviewPage,
@@ -56,6 +56,10 @@ defmodule Monitorex.DashboardLive do
   @impl true
   def handle_info(:refresh, socket) do
     Process.send_after(self(), :refresh, 2000)
+
+    # Runs update/2 of the page, which queries the storage again. The assigns of
+    # this LiveView do not change, so rendering alone would do nothing.
+    send_update(self(), socket.assigns.page, Map.put(socket.assigns.page_assigns, :id, "page"))
     {:noreply, socket}
   end
 
@@ -63,6 +67,13 @@ defmodule Monitorex.DashboardLive do
   def handle_info({:navigate, path}, socket) do
     to = navigate_to(socket, path)
     {:noreply, push_navigate(socket, to: to)}
+  end
+
+  # For text fields: the page is not mounted again, so the field keeps its focus
+  # while the visitor types
+  @impl true
+  def handle_info({:patch, path}, socket) do
+    {:noreply, push_patch(socket, to: navigate_to(socket, path))}
   end
 
   @impl true
@@ -81,11 +92,13 @@ defmodule Monitorex.DashboardLive do
   @doc false
   def resolve_page(params) do
     case params do
-      %{"page" => "host", "host" => _host} ->
-        "host"
+      %{"page" => page, "host" => key}
+      when page in ["host", "route"] and is_binary(key) and key != "" ->
+        page
 
-      %{"page" => "route", "host" => _route_key} ->
-        "route"
+      # A detail page has to know which host or route to show
+      %{"page" => page} when page in ["host", "route"] ->
+        @default_page
 
       %{"page" => page} when is_binary(page) ->
         if Map.has_key?(@pages, page), do: page, else: @default_page
@@ -98,16 +111,13 @@ defmodule Monitorex.DashboardLive do
   @doc false
   def build_page_assigns(params, "route") do
     params
-    |> Map.drop(["page"])
-    |> atomize_keys()
+    |> Helpers.page_params()
     |> normalize_route_param()
   end
 
   @doc false
   def build_page_assigns(params, _page_name) do
-    params
-    |> Map.drop(["page"])
-    |> atomize_keys()
+    Helpers.page_params(params)
   end
 
   defp resolve_and_assign(socket, params) do
@@ -136,11 +146,6 @@ defmodule Monitorex.DashboardLive do
       _ ->
         assigns
     end
-  end
-
-  # Plug checks the query string for invalid UTF-8, but not the path
-  defp atomize_keys(map) do
-    Map.new(map, fn {k, v} -> {String.to_existing_atom(k), Event.valid_utf8(v)} end)
   end
 
   defp put_read_only(page_assigns, %{assigns: %{read_only: true}}) do

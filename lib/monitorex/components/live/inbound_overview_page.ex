@@ -2,13 +2,13 @@ defmodule Monitorex.Components.Live.InboundOverviewPage do
   @moduledoc """
   LiveComponent that renders the inbound overview dashboard.
 
-  Displays summary cards (Total Requests, Routes, Error Rate), a node
-  selector for filtering, and a routes data table. Clicking a route row
-  navigates to `/route/Method:/path`.
+  Displays summary cards (Total Requests, Routes, Error Rate) and a routes
+  data table. Clicking a route navigates to its detail page.
 
   Supports sortable columns with state persisted in URL params.
   """
   use Phoenix.LiveComponent
+  import Monitorex.Components.Live.Helpers, only: [detail_path: 3, page_query: 2]
 
   alias Monitorex.ClusterPage
   alias Monitorex.Components.Core
@@ -28,7 +28,7 @@ defmodule Monitorex.Components.Live.InboundOverviewPage do
 
     sorted_routes = sort_routes(routes, sort_by, sort_dir)
     route_rows = Enum.map(sorted_routes, &build_route_row/1)
-    table_columns = build_table_columns()
+    table_columns = build_table_columns(mount_prefix)
 
     socket =
       socket
@@ -58,8 +58,7 @@ defmodule Monitorex.Components.Live.InboundOverviewPage do
     new_dir =
       if key == current_sort and current_dir == "desc", do: "asc", else: "desc"
 
-    base = "?page=inbound&sort_by=#{key}&sort_dir=#{new_dir}"
-    send(self(), {:navigate, base})
+    send(self(), {:navigate, page_query("inbound", sort_by: key, sort_dir: new_dir)})
     {:noreply, socket}
   end
 
@@ -84,10 +83,15 @@ defmodule Monitorex.Components.Live.InboundOverviewPage do
     """
   end
 
-  defp build_table_columns do
+  defp build_table_columns(mount_prefix) do
     [
       %{label: "Method", key: :method, sortable?: true},
-      %{label: "Route", key: :path, sortable?: true},
+      %{
+        label: "Route",
+        key: :path,
+        sortable?: true,
+        link: &detail_path(mount_prefix, "route", "#{&1.method}:#{&1.path}")
+      },
       %{label: "Requests", key: :requests, sortable?: true},
       %{label: "P95", key: :p95, sortable?: true}
     ]

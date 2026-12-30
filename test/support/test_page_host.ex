@@ -7,7 +7,7 @@ defmodule Monitorex.TestPageHost do
   loudly if a page component's `phx-*` bindings lack `phx-target={@myself}`:
   the event leaks to this host and raises `UndefinedFunctionError`.
 
-  Captures `{:navigate, path}` messages (sent by page components) into the
+  Captures `{:navigate, path}` and `{:patch, path}` messages (sent by page components) into the
   `:monitorex_test_navigations` ETS table so tests can assert the exact URL
   the component requested. The table is created by the test setup.
   """
@@ -22,7 +22,7 @@ defmodule Monitorex.TestPageHost do
   end
 
   @impl true
-  def handle_info({:navigate, path}, socket) do
+  def handle_info({kind, path}, socket) when kind in [:navigate, :patch] do
     if :ets.info(:monitorex_test_navigations) != :undefined do
       :ets.insert(:monitorex_test_navigations, {self(), path})
     end

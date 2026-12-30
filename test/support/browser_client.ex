@@ -84,6 +84,23 @@ defmodule Monitorex.BrowserClient do
     push(view, "event", %{type: "click", event: event, value: value, cid: 1})
   end
 
+  @doc """
+  Waits until the server sends `event` without being asked, and returns its
+  payload as JSON text.
+  """
+  def await_push(%{socket: socket} = view, event, timeout) do
+    case read_frame(socket, timeout) do
+      {:ok, data} ->
+        case Jason.decode!(data) do
+          [_join_ref, nil, _topic, ^event, payload] -> Jason.encode!(payload)
+          _other -> await_push(view, event, timeout)
+        end
+
+      :closed ->
+        raise "no #{event} within #{timeout} ms"
+    end
+  end
+
   defp open_websocket(port, csrf_token, cookie) do
     socket = connect(port)
     query = URI.encode_query(vsn: "2.0.0", _csrf_token: csrf_token)
@@ -131,8 +148,8 @@ defmodule Monitorex.BrowserClient do
     end
   end
 
-  defp read_frame(socket) do
-    case :gen_tcp.recv(socket, 2, @timeout) do
+  defp read_frame(socket, timeout \\ @timeout) do
+    case :gen_tcp.recv(socket, 2, timeout) do
       {:ok, <<1::1, 0::3, 1::4, 0::1, length::7>>} -> read_payload(socket, length)
       _closed -> :closed
     end

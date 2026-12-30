@@ -7,7 +7,15 @@ defmodule Monitorex.Components.Live.TimelinePage do
   """
 
   use Phoenix.LiveComponent
-  import Monitorex.Components.Live.Helpers, only: [format_timestamp: 1]
+
+  import Monitorex.Components.Live.Helpers,
+    only: [
+      filter_events: 2,
+      format_timestamp: 1,
+      page_query: 2,
+      parse_integer: 1,
+      search_limit: 1
+    ]
 
   alias Monitorex.ClusterPage
   alias Monitorex.Components.Core
@@ -22,26 +30,32 @@ defmodule Monitorex.Components.Live.TimelinePage do
   def update(assigns, socket) do
     mount_prefix = assigns[:mount_prefix] || "/"
     direction = assigns[:direction] || "outbound"
-    selected_id = assigns[:selected] && String.to_integer(assigns[:selected])
+    selected_id = parse_integer(assigns[:selected])
     search_query = assigns[:search] || ""
     filter_status = assigns[:status] || ""
     filter_method = assigns[:method] || ""
     show_all = assigns[:show_all] == "true"
 
-    all_events = list_events(direction, @page_size)
-    filtered = apply_filters(all_events, search_query, filter_status, filter_method)
+    # The filters look at the whole recent buffer, not only at what is displayed
+    filtering? = search_query != "" or filter_status != "" or filter_method != ""
+    load_limit = if filtering?, do: search_limit(direction), else: @page_size
+
+    filtered =
+      direction
+      |> list_events(load_limit)
+      |> filter_events(%{search: search_query, status: filter_status, method: filter_method})
+
     display_limit = if show_all, do: @page_size, else: @initial_load
     display_events = Enum.take(filtered, display_limit)
     grouped = group_by_time(display_events)
     selected_event = find_selected(display_events, selected_id)
     total_matching = length(filtered)
-    has_more = total_matching > display_limit
+    has_more = not show_all and total_matching > display_limit
 
     socket =
       socket
       |> assign(:mount_prefix, mount_prefix)
       |> assign(:direction, direction)
-      |> assign(:all_events, filtered)
       |> assign(:events, display_events)
       |> assign(:grouped_events, grouped)
       |> assign(:selected_event, selected_event)
@@ -60,50 +74,47 @@ defmodule Monitorex.Components.Live.TimelinePage do
 
   @impl true
   def handle_event("select_direction", %{"direction" => dir}, socket) do
-    base = "?page=timeline&direction=#{dir}"
-    send(self(), {:navigate, base})
+    send(self(), {:navigate, page_query("timeline", direction: dir)})
     {:noreply, socket}
   end
 
   @impl true
   def handle_event("select_event", %{"id" => id_str}, socket) do
-    url = build_filter_url(socket, %{selected: id_str})
+    url = filter_url(socket, selected: id_str)
     send(self(), {:navigate, url})
     {:noreply, socket}
   end
 
   @impl true
   def handle_event("search", %{"search" => query}, socket) do
-    url = build_filter_url(socket, %{search: query, selected: nil, show_all: nil})
-    send(self(), {:navigate, url})
+    send(self(), {:patch, filter_url(socket, search: query, show_all: nil)})
     {:noreply, socket}
   end
 
   @impl true
   def handle_event("filter_status", %{"status" => status}, socket) do
-    url = build_filter_url(socket, %{status: status, selected: nil, show_all: nil})
+    url = filter_url(socket, status: status, show_all: nil)
     send(self(), {:navigate, url})
     {:noreply, socket}
   end
 
   @impl true
   def handle_event("filter_method", %{"method" => method}, socket) do
-    url = build_filter_url(socket, %{method: method, selected: nil, show_all: nil})
+    url = filter_url(socket, method: method, show_all: nil)
     send(self(), {:navigate, url})
     {:noreply, socket}
   end
 
   @impl true
   def handle_event("load_more", _params, socket) do
-    url = build_filter_url(socket, %{show_all: "true"})
+    url = filter_url(socket, show_all: "true")
     send(self(), {:navigate, url})
     {:noreply, socket}
   end
 
   @impl true
   def handle_event("clear_filters", _params, socket) do
-    base = "?page=timeline&direction=#{socket.assigns.direction}"
-    send(self(), {:navigate, base})
+    send(self(), {:navigate, page_query("timeline", direction: socket.assigns.direction)})
     {:noreply, socket}
   end
 
@@ -117,13 +128,13 @@ defmodule Monitorex.Components.Live.TimelinePage do
           <p class="page-subtitle">
             Real-time request/response inspector —
             <%= @total_matching %> events
-            <span :if={@events != @all_events}>
+            <span :if={@total_matching > length(@events)}>
               (showing <%= length(@events) %>)
             </span>
           </p>
         </div>
         <div class="page-header-actions">
-          <Core.export_button page_name="timeline" prefix={@mount_prefix} />
+          <Core.export_button page_name="timeline" prefix={@mount_prefix} params={[direction: @direction, search: @search_query, status: @filter_status, method: @filter_method]} />
           <div class="timeline-tabs">
             <button
               phx-click="select_direction" phx-value-direction="outbound" phx-target={@myself}
@@ -144,28 +155,28 @@ defmodule Monitorex.Components.Live.TimelinePage do
         <div class="timeline-list-pane">
           <!-- Filter Bar -->
           <div class="tl-filter-bar">
-            <div class="tl-search-wrap">
+            <form id="timeline-search-form" class="tl-search-wrap" phx-change="search" phx-submit="search" phx-target={@myself} phx-auto-recover="ignore">
               <svg class="tl-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
               </svg>
               <input
                 type="text"
                 class="tl-search-input"
+                name="search"
                 placeholder="Search host or path..."
                 value={@search_query}
-                phx-keyup="search"
-                phx-target={@myself}
                 phx-debounce="300"
               />
               <button
                 :if={@search_query != "" || @filter_status != "" || @filter_method != ""}
                 phx-click="clear_filters"
                 phx-target={@myself}
+                type="button"
                 class="tl-clear-btn"
                 title="Clear filters">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
               </button>
-            </div>
+            </form>
             <div class="tl-filter-chips">
               <div class="tl-chip-group-label">Status</div>
               <div class="tl-chip-group">
@@ -378,35 +389,18 @@ defmodule Monitorex.Components.Live.TimelinePage do
 
   # ── Filter URL builder ──
 
-  # URL builder handles many filter combinations; splitting would hurt readability.
-  # credo:disable-for-next-line Credo.Check.Refactor.CyclomaticComplexity
-  defp build_filter_url(socket, overrides) do
-    assigns = socket.assigns
+  # The current filters with the given changes. The selected event is kept only if
+  # it is one of the changes.
+  defp filter_url(%{assigns: assigns}, changes) do
+    params = [
+      direction: if(assigns.direction != "outbound", do: assigns.direction),
+      search: assigns[:search_query],
+      status: assigns[:filter_status],
+      method: assigns[:filter_method],
+      show_all: if(assigns[:show_all], do: "true")
+    ]
 
-    params =
-      Map.reject(
-        %{
-          direction: Map.get(assigns, :direction, "outbound"),
-          search: overrides[:search] || Map.get(assigns, :search_query, "") || "",
-          status: overrides[:status] || Map.get(assigns, :filter_status, "") || "",
-          method: overrides[:method] || Map.get(assigns, :filter_method, "") || "",
-          show_all:
-            overrides[:show_all] || if(Map.get(assigns, :show_all), do: "true", else: nil),
-          selected: overrides[:selected] || Map.get(assigns, :selected)
-        },
-        fn {_, v} -> is_nil(v) || v == "" end
-      )
-
-    "?page=timeline" <>
-      if(params[:direction] != "outbound", do: "&direction=#{params[:direction]}", else: "") <>
-      if(params[:search] && params[:search] != "",
-        do: "&search=#{URI.encode(params[:search])}",
-        else: ""
-      ) <>
-      if(params[:status] && params[:status] != "", do: "&status=#{params[:status]}", else: "") <>
-      if(params[:method] && params[:method] != "", do: "&method=#{params[:method]}", else: "") <>
-      if(params[:show_all], do: "&show_all=true", else: "") <>
-      if params[:selected], do: "&selected=#{params[:selected]}", else: ""
+    page_query("timeline", Keyword.merge(params, changes))
   end
 
   # ── Data fetching ──
@@ -428,43 +422,6 @@ defmodule Monitorex.Components.Live.TimelinePage do
       nil -> Storage.get_event(id)
       event -> event
     end
-  end
-
-  # ── Filtering ──
-
-  defp apply_filters(events, search, status_class, method) do
-    events
-    |> maybe_filter_by_search(search)
-    |> maybe_filter_by_status(status_class)
-    |> maybe_filter_by_method(method)
-  end
-
-  defp maybe_filter_by_search(events, ""), do: events
-
-  defp maybe_filter_by_search(events, query) do
-    q = String.downcase(query)
-
-    Enum.filter(events, fn e ->
-      (e.host && String.contains?(String.downcase(e.host), q)) or
-        (e.path && String.contains?(String.downcase(e.path), q)) or
-        (e.full_url && String.contains?(String.downcase(e.full_url), q))
-    end)
-  end
-
-  defp maybe_filter_by_status(events, ""), do: events
-
-  defp maybe_filter_by_status(events, status_class) do
-    sc = String.to_existing_atom(status_class)
-    Enum.filter(events, fn e -> e.status_class == sc end)
-  rescue
-    _ -> events
-  end
-
-  defp maybe_filter_by_method(events, ""), do: events
-
-  defp maybe_filter_by_method(events, method) do
-    m = String.upcase(method)
-    Enum.filter(events, fn e -> e.method && String.upcase(e.method) == m end)
   end
 
   # ── Time bucketing ──

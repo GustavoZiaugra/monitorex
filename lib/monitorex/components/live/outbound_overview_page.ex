@@ -7,6 +7,7 @@ defmodule Monitorex.Components.Live.OutboundOverviewPage do
   Clicking a host navigates to the host detail page.
   """
   use Phoenix.LiveComponent
+  import Monitorex.Components.Live.Helpers, only: [detail_path: 3, page_query: 2]
 
   alias Monitorex.ClusterPage
   alias Monitorex.Components.Core
@@ -33,7 +34,7 @@ defmodule Monitorex.Components.Live.OutboundOverviewPage do
     sort_dir = assigns[:sort_dir] || "desc"
 
     sorted_hosts = sort_hosts(filtered_hosts, sort_by, sort_dir)
-    table_columns = build_table_columns()
+    table_columns = build_table_columns(mount_prefix)
     table_rows = build_table_rows(sorted_hosts)
 
     socket =
@@ -61,8 +62,7 @@ defmodule Monitorex.Components.Live.OutboundOverviewPage do
 
   @impl true
   def handle_event("select_node", %{"select_node" => node}, socket) do
-    base = "?page=outbound&node=#{URI.encode(node)}"
-    send(self(), {:navigate, base})
+    send(self(), {:navigate, page_query("outbound", node: node)})
     {:noreply, socket}
   end
 
@@ -73,8 +73,8 @@ defmodule Monitorex.Components.Live.OutboundOverviewPage do
     new_dir =
       if key == current_sort and current_dir == "desc", do: "asc", else: "desc"
 
-    base = "?page=outbound&sort_by=#{key}&sort_dir=#{new_dir}"
-    send(self(), {:navigate, base})
+    params = [node: socket.assigns[:selected_node], sort_by: key, sort_dir: new_dir]
+    send(self(), {:navigate, page_query("outbound", params)})
     {:noreply, socket}
   end
 
@@ -84,7 +84,7 @@ defmodule Monitorex.Components.Live.OutboundOverviewPage do
     <div class="outbound-overview">
       <Core.page_header title="Outbound Overview" subtitle="Monitor outbound HTTP requests by host">
         <Core.node_selector nodes={@nodes} selected={@selected_node} event="select_node" target={@myself} />
-        <Core.export_button page_name="outbound_overview" prefix={@mount_prefix} />
+        <Core.export_button page_name="outbound_overview" prefix={@mount_prefix} params={[node: @selected_node]} />
       </Core.page_header>
 
       <div class="summary-cards">
@@ -100,9 +100,14 @@ defmodule Monitorex.Components.Live.OutboundOverviewPage do
     """
   end
 
-  defp build_table_columns do
+  defp build_table_columns(mount_prefix) do
     [
-      %{label: "Host", key: :host, sortable?: true},
+      %{
+        label: "Host",
+        key: :host,
+        sortable?: true,
+        link: &detail_path(mount_prefix, "host", &1.host)
+      },
       %{label: "Client", key: :client, sortable?: true},
       %{label: "Requests", key: :requests, sortable?: true},
       %{label: "Avg", key: :avg_latency, sortable?: true},
@@ -115,11 +120,12 @@ defmodule Monitorex.Components.Live.OutboundOverviewPage do
     Enum.map(hosts, fn host ->
       %{
         host: host.host,
-        client: host.client || "-",
+        client: host[:client] || "-",
         requests: format_number(host.requests),
         avg_latency: format_duration(host.avg_latency),
         p95: format_ms(host.p95),
-        error_rate: format_percentage(host.error_rate)
+        # The storage returns a fraction
+        error_rate: format_percentage(host.error_rate * 100)
       }
     end)
   end
@@ -128,7 +134,7 @@ defmodule Monitorex.Components.Live.OutboundOverviewPage do
     sorted =
       case sort_by do
         "host" -> Enum.sort_by(hosts, & &1.host)
-        "client" -> Enum.sort_by(hosts, &(&1.client || ""))
+        "client" -> Enum.sort_by(hosts, &to_string(&1[:client]))
         "requests" -> Enum.sort_by(hosts, & &1.requests)
         "avg_latency" -> Enum.sort_by(hosts, & &1.avg_latency)
         "p95" -> Enum.sort_by(hosts, &(&1.p95 || 0))

@@ -98,12 +98,12 @@ defmodule Monitorex.Components.Live.LiveViewIntegrationTest do
       assert last_navigate() =~ "selected="
     end
 
-    test "search (phx-keyup)" do
+    test "search" do
       view = mount_page(TimelinePage, direction: "outbound")
 
       view
-      |> element(".tl-search-input")
-      |> render_keyup(%{"search" => "users"})
+      |> form("#timeline-search-form", search: "users")
+      |> render_change()
 
       assert last_navigate() =~ "search=users"
     end
@@ -159,8 +159,8 @@ defmodule Monitorex.Components.Live.LiveViewIntegrationTest do
       view = mount_page(OutboundRecentPage)
 
       view
-      |> element(".filter-input")
-      |> render_change(%{"host" => "api.example.com"})
+      |> form("#filter-host-form", host: "api.example.com")
+      |> render_change()
 
       assert last_navigate() =~ "host=api.example.com"
     end
@@ -188,23 +188,25 @@ defmodule Monitorex.Components.Live.LiveViewIntegrationTest do
     end
 
     test "filter_consumer" do
+      insert_inbound_event(consumer: "svc-a")
       view = mount_page(InboundRecentPage)
 
       view
-      |> element("select[phx-change=filter_consumer]")
-      |> render_change(%{"consumer" => "svc-a"})
+      |> form("#filter-consumer-form", consumer: "svc-a")
+      |> render_change()
 
       assert last_navigate() =~ "consumer=svc-a"
     end
 
     test "filter_route" do
+      insert_inbound_event(path: "/api/items")
       view = mount_page(InboundRecentPage)
 
       view
-      |> element("select[phx-change=filter_route]")
-      |> render_change(%{"route" => "GET:/api/items"})
+      |> form("#filter-route-form", route: "GET:/api/items")
+      |> render_change()
 
-      assert last_navigate() =~ "route=GET:/api/items"
+      assert last_navigate() =~ "route=GET%3A%2Fapi%2Fitems"
     end
 
     test "go_page via pagination" do

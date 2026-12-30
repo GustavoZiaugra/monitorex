@@ -161,7 +161,7 @@ defmodule Monitorex.Components.Live.OutboundRecentPageTest do
                  socket
                )
 
-      assert_received {:navigate, url}
+      assert_received {:patch, url}
       assert url =~ "host=api.example.com"
     end
 
@@ -176,9 +176,8 @@ defmodule Monitorex.Components.Live.OutboundRecentPageTest do
       assert {:noreply, _socket} =
                OutboundRecentPage.handle_event("filter_host", %{"host" => ""}, socket)
 
-      assert_received {:navigate, url}
-      # Current assigns still has previous host until re-render
-      assert url =~ "host=previous.com"
+      assert_received {:patch, url}
+      refute url =~ "host="
     end
 
     test "go_page sends navigation with page number" do

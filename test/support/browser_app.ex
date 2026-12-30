@@ -82,6 +82,16 @@ defmodule Monitorex.BrowserApp do
     end
   end
 
+  defmodule SwitchResolver do
+    @moduledoc "Gives everyone the access level that `:browser_app_access` holds."
+    @behaviour Monitorex.Resolver
+
+    @impl true
+    def resolve_user(_conn), do: %{id: 1}
+    @impl true
+    def resolve_access(_user), do: Application.fetch_env!(:monitorex, :browser_app_access)
+  end
+
   defmodule Endpoint do
     @moduledoc false
     use Phoenix.Endpoint, otp_app: :monitorex

@@ -3,11 +3,13 @@ defmodule Monitorex.Components.Live.RouteDetailPage do
   LiveComponent that shows detailed statistics for a specific inbound route.
 
   Receives a `:route` param in the format `"Method:/path"` and an optional
-  `:page` param. Displays route summary (method, path, total requests,
+  `:recent_page` param. Displays route summary (method, path, total requests,
   error rate), top consumers table, and a paginated recent requests feed.
   """
   use Phoenix.LiveComponent
-  import Monitorex.Components.Live.Helpers, only: [format_timestamp: 1]
+
+  import Monitorex.Components.Live.Helpers,
+    only: [format_timestamp: 1, page_number: 2, page_query: 2]
 
   alias Monitorex.ClusterPage
   alias Monitorex.Components.Core
@@ -30,13 +32,12 @@ defmodule Monitorex.Components.Live.RouteDetailPage do
         _ -> []
       end
 
-    page = max(1, assigns[:recent_page] || 1)
     page_size = assigns[:page_size] || @page_size
-    offset = (page - 1) * page_size
-
-    recent = ClusterPage.list_recent_inbound(route: route, limit: page_size, offset: offset)
     total_count = ClusterPage.count_recent_inbound(route: route)
     total_pages = max(1, ceil(total_count / page_size))
+    page = page_number(assigns[:recent_page], total_pages)
+    offset = (page - 1) * page_size
+    recent = ClusterPage.list_recent_inbound(route: route, limit: page_size, offset: offset)
     recent_rows = Enum.map(recent, &build_recent_row/1)
 
     sort_by = assigns[:sort_by] || "requests"
@@ -72,33 +73,24 @@ defmodule Monitorex.Components.Live.RouteDetailPage do
 
     new_dir = if key == current_sort and current_dir == "asc", do: "desc", else: "asc"
 
-    base = "?page=route&host=#{URI.encode(socket.assigns.route_key)}"
-    send(self(), {:navigate, base <> "&sort_by=#{key}&sort_dir=#{new_dir}"})
+    params = [host: socket.assigns.route_key, sort_by: key, sort_dir: new_dir]
+    send(self(), {:navigate, page_query("route", params)})
 
     {:noreply, socket}
   end
 
   @impl true
   def handle_event("go_recent_page", %{"page" => page_str}, socket) do
-    page = String.to_integer(page_str)
-    base = "?page=route&host=#{URI.encode(socket.assigns.route_key)}"
+    %{route_key: key, sort_by: sort_by, sort_dir: sort_dir} = socket.assigns
 
-    sort_params =
-      %{
-        "sort_by" => socket.assigns.sort_by,
-        "sort_dir" => socket.assigns.sort_dir
-      }
-      |> Enum.reject(fn {k, v} ->
-        (k == "sort_by" and v == "requests") or (k == "sort_dir" and v == "desc")
-      end)
-      |> Map.new()
+    params = [
+      host: key,
+      sort_by: if(sort_by != "requests", do: sort_by),
+      sort_dir: if(sort_dir != "desc", do: sort_dir),
+      recent_page: page_str
+    ]
 
-    query =
-      sort_params
-      |> Map.put("recent_page", page)
-      |> Enum.map_join("&", fn {k, v} -> "#{k}=#{URI.encode(to_string(v))}" end)
-
-    send(self(), {:navigate, base <> "&" <> query})
+    send(self(), {:navigate, page_query("route", params)})
     {:noreply, socket}
   end
 
@@ -109,12 +101,12 @@ defmodule Monitorex.Components.Live.RouteDetailPage do
       <Core.back_link to={back_href(assigns, "/inbound")} label="Back to Inbound" />
 
       <Core.page_header title={@route_key} subtitle="Route detail and consumer metrics">
-        <Core.export_button page_name="route_detail" prefix={@mount_prefix} />
+        <Core.export_button page_name="route_detail" prefix={@mount_prefix} params={[route: @route_key]} />
         </Core.page_header>
 
       <div class="summary-cards">
         <Core.summary_card label="Total Requests" value={format_number(@route_summary[:requests] || 0)} icon={~S[<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>]} />
-        <Core.summary_card label="Error Rate" value={format_percentage(@route_summary[:error_rate] || 0)} trend={if (@route_summary[:error_rate] || 0) > 0, do: :up, else: :down} icon={~S[<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>]} />
+        <Core.summary_card label="Error Rate" value={format_percentage((@route_summary[:error_rate] || 0) * 100)} trend={if (@route_summary[:error_rate] || 0) > 0, do: :up, else: :down} icon={~S[<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>]} />
         <Core.summary_card label="Avg Latency" value={format_duration(@route_summary[:avg_latency] || 0)} icon={~S[<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>]} />
       </div>
 
@@ -227,11 +219,7 @@ defmodule Monitorex.Components.Live.RouteDetailPage do
   defp format_number(n) when is_number(n), do: Integer.to_string(round(n))
   defp format_number(_), do: "0"
 
-  defp format_percentage(n) when is_number(n) do
-    "#{Float.round(n / 1, 1)}%"
-  end
-
-  defp format_percentage(_), do: "0%"
+  defp format_percentage(n), do: "#{Float.round(n / 1, 1)}%"
 
   defp format_duration(nil), do: "-"
   defp format_duration(n) when is_number(n), do: "#{Float.round(n / 1, 2)}ms"
