@@ -134,8 +134,10 @@ defmodule Monitorex.CollectorStorageTest do
     Process.sleep(1_100)
     assert {microseconds, health} = :timer.tc(&Health.check/0)
     assert microseconds < 1_000_000
-    assert %{collector_alive: true, message_queue_len: queued, uptime_seconds: 1} = health
+    assert %{collector_alive: true, message_queue_len: queued, uptime_seconds: uptime} = health
     assert queued in 4..5
+    # 1.1 seconds can contain the start of two seconds
+    assert uptime in 1..2
     for _ <- 1..5, do: send(pid, :continue)
   end
 
