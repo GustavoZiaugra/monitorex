@@ -16,6 +16,7 @@ defmodule Monitorex.Collector do
 
   alias Monitorex.Alerts
   alias Monitorex.Collector.Handlers
+  alias Monitorex.Event
 
   # ── ETS table names ──
 
@@ -51,7 +52,7 @@ defmodule Monitorex.Collector do
   Handles a telemetry event by writing it through the storage backend.
   Called by telemetry handlers.
   """
-  def handle_event(%Monitorex.Event{} = event, pid \\ __MODULE__) do
+  def handle_event(%Event{} = event, pid \\ __MODULE__) do
     GenServer.cast(pid, {:handle_event, event})
   end
 
@@ -78,7 +79,7 @@ defmodule Monitorex.Collector do
 
   @impl true
   def handle_cast({:handle_event, event}, state) do
-    event = truncate_bodies(event)
+    event = event |> Event.sanitize() |> truncate_bodies()
 
     # Dedup check for Tesla-over-Finch
     if event.dedup_key && state.dedup do

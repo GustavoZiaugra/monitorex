@@ -91,6 +91,67 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
       end
     end
 
+    test "methods without an existing atom are read back as strings" do
+      unknown = "ZQ" <> Base.encode32(:crypto.strong_rand_bytes(8), padding: false)
+
+      for direction <- [:inbound, :outbound], method <- ["PATCH", unknown] do
+        :ok =
+          SQLite.record_event(%Event{
+            timestamp: System.system_time(:microsecond),
+            direction: direction,
+            method: method,
+            host: "api.example.com",
+            path: "/method",
+            status: 200,
+            status_class: :success,
+            duration_ms: 1.0,
+            slow: true
+          })
+      end
+
+      for list <- [:list_recent_inbound, :list_recent_outbound, :list_slow_inbound] do
+        methods = SQLite |> apply(list, [[]]) |> Enum.map(& &1.method)
+        assert "PATCH" in methods
+        assert unknown in methods
+      end
+
+      assert_raise ArgumentError, fn -> String.to_existing_atom(unknown) end
+    end
+
+    # Written by versions that stored the bytes of the client as they were
+    test "rows with invalid UTF-8 are readable" do
+      bad = <<255, 254>>
+
+      for direction <- [:inbound, :outbound] do
+        :ok =
+          SQLite.record_event(%Event{
+            timestamp: System.system_time(:microsecond),
+            direction: direction,
+            method: "GET",
+            host: "h" <> bad,
+            path: "/p" <> bad,
+            consumer: "c" <> bad,
+            status: 200,
+            status_class: :success,
+            duration_ms: 1.0
+          })
+      end
+
+      rows =
+        SQLite.list_hosts() ++
+          SQLite.list_routes() ++
+          SQLite.list_consumers() ++
+          SQLite.list_endpoints_for_host("h" <> bad) ++
+          SQLite.list_consumers_for_route("GET:/p" <> bad) ++
+          Enum.map(
+            SQLite.list_recent_inbound() ++ SQLite.list_recent_outbound(),
+            &Map.take(&1, [:host, :path, :method, :consumer])
+          )
+
+      assert length(rows) >= 7
+      assert {:ok, _json} = Jason.encode(rows)
+    end
+
     test "counts requests that failed without a response as errors" do
       for {direction, extra} <- [outbound: [host: "down.example.com"], inbound: [consumer: "svc"]] do
         :ok =
@@ -135,7 +196,7 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
 
       assert retrieved != nil
       assert retrieved.direction == :outbound
-      assert retrieved.method == :POST
+      assert retrieved.method == "POST"
       assert retrieved.status == 201
       assert retrieved.duration_ms == 123.0
     end

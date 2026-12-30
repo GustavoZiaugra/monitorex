@@ -58,6 +58,20 @@ defmodule Monitorex.ConsumerIdentifierTest do
     end
   end
 
+  describe "invalid UTF-8 from the client" do
+    @replacement <<0xFFFD::utf8>>
+
+    test "is replaced in the basic-auth username" do
+      c = conn([{"authorization", "Basic " <> Base.encode64(<<255, 254>> <> "bob:x")}])
+      assert ConsumerIdentifier.identify(c) == @replacement <> "bob"
+    end
+
+    test "is replaced in the API key" do
+      c = conn([{"x-api-key", "ab" <> <<255>> <> "cd"}])
+      assert ConsumerIdentifier.identify(c) == "ab" <> @replacement <> "cd"
+    end
+  end
+
   describe "priority order" do
     test "basic-auth takes priority over x-api-key" do
       c =
@@ -87,6 +101,16 @@ defmodule Monitorex.ConsumerIdentifierTest do
         ])
 
       assert ConsumerIdentifier.identify(c) == "custom-tenant"
+    end
+
+    test "invalid UTF-8 in its result is replaced" do
+      assert ConsumerIdentifier.identify(conn([{"x-consumer", "a" <> <<255>>}])) ==
+               "a" <> <<0xFFFD::utf8>>
+    end
+
+    test "a result that is not a string is kept" do
+      Application.put_env(:monitorex, :consumer_fn, fn _conn -> :internal end)
+      assert ConsumerIdentifier.identify(conn([])) == :internal
     end
 
     test "falls through when custom fn returns nil" do
