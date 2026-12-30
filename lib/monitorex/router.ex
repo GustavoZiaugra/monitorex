@@ -5,7 +5,7 @@ defmodule Monitorex.Router do
   ## Usage
 
       defmodule MyAppWeb.Router do
-        use Phoenix.Router
+        use MyAppWeb, :router
         import Monitorex.Router
 
         pipeline :monitoring do
