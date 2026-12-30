@@ -4,40 +4,47 @@
 
 ### Added
 
-- `Monitorex.Storage.list_endpoints/0`, and an optional callback of the same name for
-  storage backends.
 - `GET /monitorex/metrics`, which the README described, with the new
   `Monitorex.MetricsPlug`. The metrics contain host names, paths and consumers. They
   are mounted together with the REST API and are as open as it is: only the pipeline
   protects them. `api_path: false` also disables them. The new `:metrics_path` option of
   `http_dashboard/1` sets their path, enables them without the REST API, or disables them.
+- `Monitorex.Storage.list_endpoints/0`, and an optional callback of the same name for
+  storage backends.
+- The health check returns `storage_backend` and `stored_events`, `/metrics` of the REST
+  API returns `window_covered_seconds`, and hosts and routes have a `:last_seen`.
 
 ### Fixed
+
+Collected events:
 
 - With `clients: [:tesla, :finch]`, a request of Tesla on Finch is counted once. It
   was always counted twice. The `:finch` event is kept.
 - Inbound requests that raise, throw, or exit in a controller are recorded, with the
   status that Phoenix sends. They were missing. The error of the event is only the
   name of the exception, because its message can quote headers and parameters.
+- A request through a forwarded Phoenix router is counted once.
 - Tesla requests that fail to connect count as errors. They looked like successful
   requests without a status.
-- An event that cannot be recorded no longer stops the monitoring of all outbound
-  requests until the next health check. This happened with streamed responses that
-  collect decoded items or keep the headers in a map. Such events are now recorded,
-  and any other failure is logged at most once a minute.
-- Streamed responses are recorded with their status and headers, so HTTP errors count:
-  Req with `into: collectable`, and `Finch.stream/5` on HTTP/1 with any accumulator.
 - Tesla events show the request headers that were sent. They showed the response
   headers. The usual headers are redacted.
 - Tesla events have request and response bodies, if body storage is enabled or the
   request is slow. The documentation now says that inbound events have no bodies.
-- A request through a forwarded Phoenix router is counted once.
+- Streamed responses are recorded with their status and headers, so HTTP errors count:
+  Req with `into: collectable`, and `Finch.stream/5` on HTTP/1 with any accumulator.
+- An event that cannot be recorded no longer stops the monitoring of all outbound
+  requests until the next health check. This happened with streamed responses that
+  collect decoded items or keep the headers in a map. Such events are now recorded,
+  and any other failure is logged at most once a minute.
 - Paths of Finch and Req requests are grouped like those of Tesla, so `/users/1` and
   `/users/2` are one endpoint, `/users/:id`. The URL of the event keeps the real path.
 - Words of 8 letters or more, such as `/customers`, are no longer grouped as
   `/:token`. A token must have a digit.
 - `:max_endpoints_per_host` (default 200) works. It had no effect. Further paths of a
   host are counted as `/:other`.
+
+Storage:
+
 - p50, p95 and p99 no longer disappear a few seconds after a host or route has
   received ten requests. They are computed from its newest 200 requests, and
   requests with the same duration all count.
@@ -48,14 +55,13 @@
 - The memory of the ETS backend no longer grows with each host and route that was
   ever seen, nor with each request if `clients: [:tesla, :finch]` is set. The
   `:dedup_ttl` option, in seconds, now has an effect.
-- Opening an event with a compressed or binary body no longer crashes the timeline,
-  which shows the size of the body instead. Bodies are cut between characters.
 - The SQLite backend returns the same data as ETS:
   - The home page no longer returns 500.
   - Events keep their source, full URL, error, and headers.
   - Hosts and routes have percentiles.
   - The endpoints of a host no longer include those of hosts with a similar name, and
     are correct for IPv6 addresses.
+- With the SQLite backend, alerts fire, and the Prometheus metrics are not empty.
 - The SQLite backend no longer stops your application. Without `exqlite`,
   Monitorex uses ETS, as documented. A missing directory is created. If the
   database cannot be opened, events are dropped and a warning is logged.
@@ -64,10 +70,9 @@
   hundred, and no longer rewrites the whole file every five seconds.
 - An event that SQLite cannot store because the database is locked is logged.
   It was lost silently.
-- Alerts, the Prometheus metrics and the health check read the configured storage
-  backend. With SQLite, alerts never fired and the metrics were empty.
-- The health check answers while the Collector is busy, where it returned 500, and
-  `uptime_seconds` is no longer always 0.
+
+Alerts, metrics and health check:
+
 - The alert configuration of the README works. Rules with `:condition` were ignored
   without a message, and nothing read `:slack_webhook_url`, `:discord_webhook_url`
   and `:smtp`. Rules without `:notifiers` now use these settings. **If you have such
@@ -87,30 +92,85 @@
 - Email alerts are sent. The message was not valid for `gen_smtp`, and its results
   were not understood. Logging in requires STARTTLS with a trusted certificate.
 - Slack, Discord and webhook alerts work without `hackney`, which was needed but not
-  documented. Alerts are also sent with the SQLite backend.
+  documented.
 - The health check no longer reports `degraded` once the recent tables are full, which
   is their normal state. `uptime_seconds` is the uptime of the Collector instead of 0,
-  and the check answers while the Collector is busy.
+  and the check answers while the Collector is busy, where it returned 500.
 - The pipeline of the README, the guide and the installer accepts JSON, so that the
   health check no longer answers 406 to `Accept: application/json`. Add `"json"` to
   the `:accepts` plug of an existing pipeline if you need this.
+
+Dashboard:
+
+- Open pages update every 2 seconds, as documented. The timer ran, but the page
+  never queried the storage again.
+- Pagination works. Page 2 of the recent feeds opened the outbound overview, and
+  page 2 of a host or route page crashed.
+- The node, host, consumer, and route filters work in the browser. They were not
+  inside a form, so the LiveView client raised an error. An empty host field
+  removes the filter.
+- Typing in the search box of the timeline filters the events instead of crashing
+  the page. The host field and the search box keep the focus while you type.
+- The search and the filters of the timeline cover the whole recent buffer
+  (`:max_recent` and `:max_recent_inbound`), not only the newest 100 events.
+- Opening an event with a compressed or binary body no longer crashes the timeline,
+  which shows the size of the body instead. Bodies are cut between characters.
+- Hosts and routes in the overviews link to their detail pages.
+- The error rates of hosts and routes were shown 100 times too small.
+- Hosts, routes, consumers, and searches with characters such as `&`, `+`, or `#`
+  no longer break sorting, filters, and pagination.
+- The sorted column shows its arrow, and sorting consumers by average latency
+  gives the right order.
+- Unknown URL parameters, such as `utm_source`, and malformed values no longer
+  cause an error page.
+- The client column of the outbound overview is filled.
+- With `:cluster_mode`, page 2 and later of the recent feeds no longer skip events.
+
+REST API and exports:
+
+- The `method`, `status`, and `since` filters of `/events` apply before `limit` and
+  `offset`, so no matching events are missing, and `X-Total-Count` counts all of
+  them.
+- `/metrics?host=` also applies to the figures of the window, `error_rate` is filled
+  without a host too, and the window is no longer limited to 500 requests.
+  `window_covered_seconds` tells how much of the window the stored events cover.
+  `rps` is computed over that time.
+- `/hosts` returns `last_seen`, which was always `null`.
+- Array parameters such as `status[]=1` count as absent, where they returned 500.
+  `limit=abc` gives the default of 50 events instead of 1.
+- The export buttons export what the page shows, with its host, route, direction,
+  and filters. The export of a host page always returned 404, the one of a route
+  page held the consumers of all routes, and the one of the timeline held only
+  outbound events.
+- `avg_latency` in the export of consumers is filled.
+
+Installer and guide:
+
+- `mix monitorex.install` can run again. It leaves a router that already mounts the
+  dashboard alone; it added a second dashboard, which did not compile.
+- `--path admin/mx` is written as `/admin/mx`.
+- The guide and the installer say that an API scope below the dashboard path must
+  come before the dashboard scope. The guide has the right URLs for the health
+  check and for local testing.
 
 ### Changed
 
 - SQLite databases are upgraded when they are opened, and keep their data. Monitorex
   0.9.4 and older cannot read the events of an upgraded database. Copy the file
   before the update if you may want to go back.
-- SQLite databases now contain the redacted headers and URLs of requests, as the
-  memory of the ETS backend does.
+- SQLite databases now contain the redacted headers, the URLs and the errors of
+  requests, as the memory of the ETS backend does.
 - SQLite creates two more files next to the database, with the suffixes `-wal` and
   `-shm`. The file no longer shrinks when events expire, but reuses the space.
-- Hosts and routes have a `:last_seen`, and all lists have a stable order.
-- The health check also returns `storage_backend` and `stored_events`.
-- The log messages of the notifiers no longer contain the URL of a webhook, which is a
-  secret.
+- `Monitorex.Storage` lists and counts recent events with three more filters:
+  `:method`, `:status`, and `:since`. A custom storage backend must apply them too.
+- All lists of the storage have a stable order.
+- The "Cluster > Nodes" menu entry is gone. There is no such page, and it opened the
+  outbound overview.
 - In Prometheus, `monitorex_requests_total` and `monitorex_errors_total` have the type
   `counter` instead of `gauge`.
-- `:alert_name` of an alert is always a string.
+- `:alert_name` of an alert is always a string, and the log messages of the notifiers
+  no longer contain the URL of a webhook, which is a secret.
 
 ### Upgrade notes
 

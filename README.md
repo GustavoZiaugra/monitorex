@@ -25,10 +25,10 @@ Monitorex monitors outbound (Tesla, Finch/Req) and inbound (Phoenix) HTTP traffi
 - **Responsive** — works on desktop and mobile (collapsible sidebar, card-layout tables)
 - **Dark theme** — polished design system with SVG icons and custom properties
 - **Cluster support** — aggregate data across multiple BEAM nodes
-- **Health check** — `GET /monitorex/health` with Collector status, queue depths, ETS sizes
-- **Prometheus metrics** — `GET /monitorex/metrics` for requests, errors, latency, ETS sizes ([access](#prometheus-metrics))
+- **Health check** — `GET /monitorex/health`, below the mount path, with Collector status, queue depths, ETS sizes
+- **Prometheus metrics** — `GET /monitorex/metrics`, below the mount path, for requests, errors, latency, ETS sizes ([access](#prometheus-metrics))
 - **Alert webhooks** — configurable thresholds (error rate, latency, request rate, host down) with debounced dispatch
-- **CSV/JSON export** — download any dashboard view as `.csv` or `.json`
+- **CSV/JSON export** — download any dashboard view, with its filters, as `.csv` or `.json`
 - **REST API** — programmatic access to hosts, routes, events, and metrics via JSON endpoints
 - **Slow request tracing** — separate history of requests exceeding a latency threshold, with the request/response bodies of outbound ones
 - **Alert Center** — live alerts page with firing status, history, acknowledge, and snooze controls
@@ -578,6 +578,11 @@ Errors return:
 | `host` | string | all | Filter to a specific host |
 | `window` | integer | 300 | Time window in seconds for RPS/error rate |
 
+`error_rate` is a fraction (`0.05`) over everything that is stored. `window_error_rate` is a
+percentage (`5.0`) over the window. With ETS, the window figures can only include the last
+`:max_recent` requests of all hosts. If these do not go back to the start of the window,
+`window_covered_seconds` is smaller than `window_seconds`, and `rps` is the rate during that time.
+
 ### Pagination
 
 Paginated endpoints (`/api/events`) return these response headers:
@@ -592,6 +597,9 @@ Paginated endpoints (`/api/events`) return these response headers:
 All endpoints include `Access-Control-Allow-Origin: *` and respond to `OPTIONS` preflight requests.
 
 ### Examples
+
+The paths are below the mount path of the dashboard. These examples are for a dashboard at `/`; in
+`scope "/monitoring"`, the first one is `/monitoring/api/hosts`.
 
 ```bash
 # List all hosts
