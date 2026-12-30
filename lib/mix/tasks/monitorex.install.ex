@@ -17,6 +17,8 @@ if Code.ensure_loaded?(Igniter) do
         redundant (it is disabled with `api_path: false` either way)
       * where to mount (a `--path` option, defaulting to `/monitoring`, warned about when it
         collides with an existing scope)
+      * whether the dashboard is already mounted (then the router is left as it is, so you
+        can run the task again, for example to enable the source of a new dependency)
       * Req traffic is captured through the `:finch` source (no `req_telemetry`
         dependency is added)
 
@@ -33,6 +35,8 @@ if Code.ensure_loaded?(Igniter) do
     """
 
     use Igniter.Mix.Task
+
+    alias Igniter.Code.Common
 
     @default_mount_path "/monitoring"
     @config_files ["config.exs", "runtime.exs", "dev.exs", "prod.exs", "test.exs"]
@@ -54,8 +58,6 @@ if Code.ensure_loaded?(Igniter) do
 
     @impl Igniter.Mix.Task
     def igniter(igniter) do
-      mount_path = mount_path(igniter)
-
       {igniter, router} = Igniter.Libs.Phoenix.select_router(igniter)
 
       if router == nil do
@@ -68,32 +70,65 @@ if Code.ensure_loaded?(Igniter) do
         """)
       else
         igniter
-        |> maybe_warn_mount_collision(router, mount_path)
-        |> maybe_warn_api_scope(router)
-        |> add_import(router)
-        |> ensure_pipeline(router)
-        |> add_mount_scope(router, mount_path)
+        |> ensure_mounted(router)
         |> configure_sources()
         |> maybe_configure_clients()
       end
     end
 
+    # A router can hold one dashboard, so a second mount would not compile
+    defp ensure_mounted(igniter, router) do
+      if dashboard_mounted?(igniter, router) do
+        Igniter.add_notice(igniter, """
+        Monitorex is already mounted in #{inspect(router)}. The router was not changed.
+
+        To move the dashboard, change the scope around `http_dashboard`.
+        """)
+      else
+        mount_path = mount_path(igniter)
+
+        igniter
+        |> maybe_warn_mount_collision(router, mount_path)
+        |> maybe_warn_api_scope(router, mount_path)
+        |> add_import(router)
+        |> ensure_pipeline(router)
+        |> add_mount_scope(router, mount_path)
+      end
+    end
+
+    defp dashboard_mounted?(igniter, router) do
+      in_router?(igniter, router, fn zipper ->
+        found =
+          Common.move_to(zipper, fn
+            %{node: {:http_dashboard, _meta, args}} when is_list(args) -> true
+            %{node: {{:., _, [_module, :http_dashboard]}, _meta, _args}} -> true
+            _zipper -> false
+          end)
+
+        match?({:ok, _}, found)
+      end)
+    end
+
     defp mount_path(igniter) do
       options = igniter.args.options
 
-      cond do
-        options[:path] ->
-          options[:path]
+      path =
+        cond do
+          options[:path] ->
+            options[:path]
 
-        igniter.assigns[:test_mode?] || options[:yes] ->
-          @default_mount_path
+          igniter.assigns[:test_mode?] || options[:yes] ->
+            @default_mount_path
 
-        true ->
-          case Mix.shell().prompt("Mount Monitorex at which path? [#{@default_mount_path}]") do
-            "" -> @default_mount_path
-            path -> path
-          end
-      end
+          true ->
+            case Mix.shell().prompt("Mount Monitorex at which path? [#{@default_mount_path}]") do
+              "" -> @default_mount_path
+              path -> path
+            end
+        end
+
+      # Phoenix warns about scopes without a leading slash
+      "/" <> (path |> String.trim() |> String.trim("/"))
     end
 
     defp maybe_warn_mount_collision(igniter, router, mount_path) do
@@ -109,16 +144,19 @@ if Code.ensure_loaded?(Igniter) do
       end
     end
 
-    defp maybe_warn_api_scope(igniter, router) do
+    defp maybe_warn_api_scope(igniter, router, mount_path) do
+      api_path = String.trim_trailing(mount_path, "/") <> "/api"
+
       if router_has_scope?(igniter, router, "/api") do
         Igniter.add_warning(igniter, """
         An existing `scope "/api"` was detected in #{inspect(router)}.
 
         Monitorex's built-in REST API is disabled (`http_dashboard api_path: false`) so
         it does not conflict with your existing `/api` routes. To enable the Monitorex
-        REST API, mount it in a separate scope:
+        REST API, mount it in a separate scope, before the dashboard scope. After it, the
+        pages of the dashboard would answer its URLs:
 
-            scope "/monitoring/api" do
+            scope "#{api_path}" do
               forward "/", Monitorex.ApiPlug
             end
         """)
@@ -128,17 +166,20 @@ if Code.ensure_loaded?(Igniter) do
     end
 
     defp router_has_scope?(igniter, router, path) do
-      case Igniter.Project.Module.find_module(igniter, router) do
-        {:ok, {_igniter, _source, zipper}} ->
-          case Igniter.Code.Function.move_to_function_call(zipper, :scope, [1, 2, 3], fn fc ->
-                 Igniter.Code.Function.argument_equals?(fc, 0, path)
-               end) do
-            {:ok, _} -> true
-            _ -> false
-          end
+      in_router?(igniter, router, fn zipper ->
+        case Igniter.Code.Function.move_to_function_call(zipper, :scope, [1, 2, 3], fn fc ->
+               Igniter.Code.Function.argument_equals?(fc, 0, path)
+             end) do
+          {:ok, _} -> true
+          _ -> false
+        end
+      end)
+    end
 
-        _ ->
-          false
+    defp in_router?(igniter, router, fun) do
+      case Igniter.Project.Module.find_module(igniter, router) do
+        {:ok, {_igniter, _source, zipper}} -> fun.(zipper)
+        _ -> false
       end
     end
 
@@ -146,7 +187,7 @@ if Code.ensure_loaded?(Igniter) do
       Igniter.Project.Module.find_and_update_module(igniter, router, fn zipper ->
         case Igniter.Libs.Phoenix.move_to_router_use(igniter, zipper) do
           {:ok, use_zipper} ->
-            {:ok, Igniter.Code.Common.add_code(use_zipper, "import Monitorex.Router")}
+            {:ok, Common.add_code(use_zipper, "import Monitorex.Router")}
 
           :error ->
             :error
@@ -285,7 +326,7 @@ if Code.ensure_loaded?(Igniter) do
     end
 
     defp finch_adapter_literal?(zipper) do
-      case Igniter.Code.Common.expand_literal(zipper) do
+      case Common.expand_literal(zipper) do
         {:ok, {Tesla.Adapter.Finch, _}} -> true
         {:ok, Tesla.Adapter.Finch} -> true
         _ -> false
