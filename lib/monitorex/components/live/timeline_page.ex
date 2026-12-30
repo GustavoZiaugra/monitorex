@@ -11,6 +11,7 @@ defmodule Monitorex.Components.Live.TimelinePage do
 
   alias Monitorex.ClusterPage
   alias Monitorex.Components.Core
+  alias Monitorex.Event
   alias Monitorex.HeaderRedactor
   alias Monitorex.Storage
 
@@ -338,7 +339,7 @@ defmodule Monitorex.Components.Live.TimelinePage do
                 <span>Response Body</span>
               </div>
               <%= if @selected_event.response_body do %>
-                <pre class="body-block"><%= maybe_truncate_body(@selected_event.response_body) %></pre>
+                <pre class="body-block"><%= body_text(@selected_event.response_body) %></pre>
               <% else %>
                 <p class="detail-empty">No response body captured</p>
               <% end %>
@@ -353,7 +354,7 @@ defmodule Monitorex.Components.Live.TimelinePage do
                 <span>Request Body</span>
               </div>
               <%= if @selected_event.request_body do %>
-                <pre class="body-block"><%= maybe_truncate_body(@selected_event.request_body) %></pre>
+                <pre class="body-block"><%= body_text(@selected_event.request_body) %></pre>
               <% else %>
                 <p class="detail-empty">No request body captured</p>
               <% end %>
@@ -524,6 +525,18 @@ defmodule Monitorex.Components.Live.TimelinePage do
       String.slice(text, 0, max - 3) <> "..."
     else
       text
+    end
+  end
+
+  # Compressed responses and images cannot be sent to the browser as text. Older
+  # versions stored text that ends in the middle of a character.
+  defp body_text(body) when is_binary(body) do
+    text = Event.drop_partial_character(body)
+
+    if String.valid?(text) do
+      maybe_truncate_body(text)
+    else
+      "Binary body, #{byte_size(body)} bytes"
     end
   end
 
