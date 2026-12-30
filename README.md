@@ -26,14 +26,14 @@ Monitorex monitors outbound (Tesla, Finch/Req) and inbound (Phoenix) HTTP traffi
 - **Dark theme** — polished design system with SVG icons and custom properties
 - **Cluster support** — aggregate data across multiple BEAM nodes
 - **Health check** — `GET /monitorex/health` with Collector status, queue depths, ETS sizes
-- **Prometheus metrics** — `GET /monitorex/metrics` for requests, errors, latency, ETS sizes
-- **Alert webhooks** — configurable thresholds (error_rate, host_down, high_latency) with debounced dispatch
+- **Prometheus metrics** — `GET /monitorex/metrics` for requests, errors, latency, ETS sizes ([access](#prometheus-metrics))
+- **Alert webhooks** — configurable thresholds (error rate, latency, request rate, host down) with debounced dispatch
 - **CSV/JSON export** — download any dashboard view as `.csv` or `.json`
 - **REST API** — programmatic access to hosts, routes, events, and metrics via JSON endpoints
 - **Slow request tracing** — separate history of requests exceeding a latency threshold, with the request/response bodies of outbound ones
 - **Alert Center** — live alerts page with firing status, history, acknowledge, and snooze controls
 - **Alert History** — GenServer-backed ETS storage for alert records with lifecycle management
-- **Native notifications** — Slack, Discord, and Email notifiers with debounced dispatch
+- **Native notifications** — Slack, Discord, webhook, and Email notifiers with debounced dispatch
 - **Persistent storage** — optional SQLite backend via swappable `Storage.Backend` behaviour (ETS remains default)
 - **No database required** — all data lives in ETS tables (in-memory) by default
 
@@ -125,7 +125,7 @@ defmodule MyAppWeb.Router do
 
   # Dashboard pipeline — mirrors :browser minus CSP.
   pipeline :monitoring do
-    plug :accepts, ["html"]
+    plug :accepts, ["html", "json"]
     plug :fetch_session
     plug :fetch_live_flash
   end
@@ -133,6 +133,7 @@ defmodule MyAppWeb.Router do
   scope "/", host: "monitoring." do
     pipe_through :monitoring
     # api_path: false — the REST API is unauthenticated and defaults to /api.
+    # This also disables the Prometheus metrics, see "Prometheus metrics" below.
     http_dashboard api_path: false
   end
 end
@@ -237,7 +238,7 @@ If no resolver is configured, a default resolver grants full access (`:all`).
 - `{:forbidden, path}` — redirect to `path`
 
 The resolver protects the dashboard pages and the CSV/JSON exports. It does **not** protect the
-[REST API](#rest-api) and the health check, which only run through the pipeline of the scope. An
+[REST API](#rest-api), the [metrics](#prometheus-metrics) and the health check, which only run through the pipeline of the scope. An
 `:on_mount` hook of your own protects the pages but not the exports, so also configure a resolver or
 use a plug in the pipeline.
 
@@ -414,11 +415,14 @@ config :monitorex, :sqlite_max_age_seconds, 7 * 24 * 60 * 60
 Configure alert rules and notification channels:
 
 ```elixir
-# Alert thresholds evaluated every cleanup cycle
+# Alert thresholds evaluated every cleanup cycle, for each outbound host
 config :monitorex, :alerts, [
+  # More than 5% errors in the last 5 minutes (the default window)
   %{name: :high_error_rate, condition: :error_rate, threshold: 0.05},
-  %{name: :host_down, condition: :host_down, threshold: 3},
-  %{name: :high_latency, condition: :high_latency, threshold: 1_000}
+  # No requests to a host that was used before, for 10 minutes
+  %{name: :host_down, condition: :host_down, window_seconds: 600},
+  # Average latency above 1 second in the last minute
+  %{name: :high_latency, condition: :high_latency, threshold: 1_000, window_seconds: 60}
 ]
 
 # Slack webhook
@@ -427,7 +431,7 @@ config :monitorex, :slack_webhook_url, "https://hooks.slack.com/services/..."
 # Discord webhook
 config :monitorex, :discord_webhook_url, "https://discord.com/api/webhooks/..."
 
-# SMTP (requires :gen_smtp)
+# SMTP (requires {:gen_smtp, "~> 1.2"} in your deps)
 config :monitorex, :smtp,
   relay: "smtp.example.com",
   username: "alerts@example.com",
@@ -436,7 +440,33 @@ config :monitorex, :smtp,
   to: ["oncall@example.com"]
 ```
 
-Rules can also be added/removed at runtime via `Monitorex.Alerts.add_rule/1` and `remove_rule/1`.
+These notifiers receive the alerts of every rule. A rule with its own `:notifiers` uses those
+instead, which can also be a webhook that receives the alert as JSON:
+
+```elixir
+%{
+  name: "Payments are slow",
+  metric: :p99_latency_ms,
+  op: :gt,
+  threshold: 2_000,
+  window_seconds: 300,
+  min_interval_seconds: 900,
+  notifiers: [webhook: "https://hooks.example.com/alerts", email: "payments@example.com"]
+}
+```
+
+- The conditions are `:error_rate` (0.0 to 1.0), `:high_latency` or `:avg_latency_ms`,
+  `:p99_latency_ms`, `:requests_per_min` and `:host_down`. `:condition` and `:metric` are the same key.
+- `:host_down` means that your application sent no request to the host for `:window_seconds`. It has
+  no `:threshold`, and it also fires for hosts that you just stopped calling.
+- The same alert fires again for the same host after `:min_interval_seconds` (default: 300, or
+  `config :monitorex, :alert_min_interval_seconds, 600`). Snoozed alerts wait until the snooze ends.
+- Slack, Discord and webhooks need no extra package. If your application has `:hackney`, it is used.
+- Emails go to port 587 with STARTTLS and a trusted certificate when a user name is set. For another
+  port or other TLS settings, see `Monitorex.Notifiers.Email`.
+
+Rules can also be added/removed at runtime via `Monitorex.Alerts.add_rule/1` and `remove_rule/1`. See
+`Monitorex.Alerts` for all details.
 
 ## Pages
 
@@ -451,6 +481,48 @@ Rules can also be added/removed at runtime via `Monitorex.Alerts.add_rule/1` and
 | Timeline | `/timeline` | Split-pane event inspector with request/response detail |
 | Route Detail | `/route/:key` | Consumer breakdown + recent requests |
 | Alerts | `/alerts` | Alert summary, firing alerts, history table |
+
+## Prometheus metrics
+
+`http_dashboard/1` serves the metrics at `/monitorex/metrics` below its mount point, for example
+`/monitoring/monitorex/metrics`.
+
+> **⚠️ Security warning.** The metrics contain the names of the hosts that your application calls,
+> request paths and consumer names. Their access is the same as that of the [REST API](#rest-api): there is
+> **no authentication** apart from the pipeline of the scope, and a `Monitorex.Resolver` does not
+> protect them. For this reason `api_path: false`, which the installer also sets, disables the metrics too.
+
+To serve the metrics without the REST API, set their path. Do this only if the pipeline, or your
+network, restricts who can reach it:
+
+```elixir
+http_dashboard api_path: false, metrics_path: "/monitorex/metrics"
+```
+
+A Prometheus server cannot log in like a user. If the pipeline of the dashboard requires that, mount
+the plug separately, **above** the scope of the dashboard, with an authentication that Prometheus supports:
+
+```elixir
+scope "/" do
+  pipe_through :metrics_auth
+  get "/monitorex/metrics", Monitorex.MetricsPlug, []
+end
+```
+
+`metrics_path: false` disables only the metrics.
+
+## Health check
+
+`GET /monitorex/health`, also below the mount point, returns 200, or 503 if the Collector does not run
+or has more than 10,000 events waiting. If the pipeline of the dashboard rejects your probe, because it
+requires a login or answers 406 to `Accept: application/json`, mount the plug separately, above the
+scope of the dashboard:
+
+```elixir
+scope "/" do
+  get "/monitorex/health", Monitorex.HealthPlug, []
+end
+```
 
 ## REST API
 
