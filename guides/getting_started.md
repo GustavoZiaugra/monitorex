@@ -120,8 +120,10 @@ end
 mix phx.server
 ```
 
-Visit `https://monitoring.example.com/` (or `http://localhost:4000/` while
-testing locally) to see your dashboard.
+Visit `https://monitoring.example.com/` to see your dashboard, or
+`http://monitoring.localhost:4000/` while testing locally. `http://localhost:4000/`
+does not match `host: "monitoring."` and shows your own app. With a path prefix
+(see below), visit `http://localhost:4000/monitoring`.
 
 The dashboard is mountable under any path prefix — asset and navigation links
 are derived from the mount point. The LiveView client connects to your app's
@@ -166,10 +168,12 @@ http_dashboard api_path: false
 ```
 
 If you do need it, keep it off the dashboard scope and mount the plug yourself
-under your own pipeline and/or a dedicated path:
+under your own pipeline and/or a dedicated path. If that path is below the one of
+the dashboard, as here, the API scope must come **first**. After the dashboard
+scope, `/monitoring/api/hosts` would open a dashboard page:
 
 ```elixir
-# Keep http_dashboard api_path: false, then forward the API explicitly:
+# Before the dashboard scope, which keeps http_dashboard api_path: false
 scope "/monitoring/api" do
   pipe_through :api  # your authenticated API pipeline
   forward "/", Monitorex.ApiPlug
@@ -286,8 +290,9 @@ Monitorex defaults to **ETS storage (in-memory)**:
 mix compile
 mix phx.server
 
-# Health check (no auth)
-curl http://localhost:4000/monitorex/health
+# Health check (no auth). It is below the path where the dashboard is mounted.
+curl http://localhost:4000/monitoring/monitorex/health   # scope "/monitoring", as the installer does
+curl http://monitoring.localhost:4000/monitorex/health   # scope "/", host: "monitoring."
 ```
 
 The health endpoint reports Collector status, ETS table sizes, and total ETS
