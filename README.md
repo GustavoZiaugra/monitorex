@@ -278,8 +278,9 @@ Outbound requests are counted per host and path, with IDs and tokens in the path
 `/users/1` and `/users/2` are both `/users/:id`. See `Monitorex.UrlNormalizer`.
 
 ```elixir
-# Your own patterns for a path segment, checked first
-config :monitorex, :url_normalizer_patterns, [{~r/\A[A-Z]{2}\d{4}\z/, ":product_code"}]
+# Your own patterns for a path segment, checked first. From OTP 28 on, a regex needs
+# the E modifier to be in the configuration of a release. Remove the E for older versions.
+config :monitorex, :url_normalizer_patterns, [{~r/\A[A-Z]{2}\d{4}\z/E, ":product_code"}]
 
 # Further paths of a host are counted together as "/:other" (default: 200, 0 for no limit)
 config :monitorex, :max_endpoints_per_host, 200

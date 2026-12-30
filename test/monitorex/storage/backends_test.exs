@@ -156,6 +156,54 @@ defmodule Monitorex.Storage.BackendsTest do
     assert [%{path: "/u"}] = before_prune.endpoints["a_b"]
     assert [%{path: "/six"}] = before_prune.endpoints["::1"]
     assert [%{path: "/v"}] = before_prune.endpoints["fe80"]
+    assert Enum.all?(before_prune.hosts, &(&1.client == :finch))
+  end
+
+  test "apply the filters of the API in the same way" do
+    now = System.system_time(:microsecond)
+
+    results =
+      for backend <- @backends do
+        use_backend(backend)
+
+        for i <- 1..60 do
+          attrs = [
+            path: "/#{i}",
+            method: if(i <= 5, do: "POST", else: "GET"),
+            status: if(rem(i, 2) == 0, do: 500, else: 200),
+            timestamp: now + i * 1_000
+          ]
+
+          :ok = backend.record_event(outbound(attrs))
+          :ok = backend.record_event(inbound(attrs))
+        end
+
+        for filters <- [
+              [method: "POST"],
+              [status: 500, method: "POST"],
+              [since: now + 58_000],
+              [since: now + 4_000, method: "POST", limit: 1],
+              [method: "DELETE"]
+            ] do
+          paths = &Enum.map(&1, fn event -> event.path end)
+
+          {paths.(Storage.list_recent_outbound(filters)),
+           paths.(Storage.list_recent_inbound(filters)), Storage.count_recent_outbound(filters),
+           Storage.count_recent_inbound(filters)}
+        end
+      end
+
+    expected =
+      for {paths, count} <- [
+            {~w(/5 /4 /3 /2 /1), 5},
+            {~w(/4 /2), 2},
+            {~w(/60 /59 /58), 3},
+            {~w(/5), 2},
+            {[], 0}
+          ],
+          do: {paths, paths, count, count}
+
+    assert results == [expected, expected]
   end
 
   for backend <- @backends do
