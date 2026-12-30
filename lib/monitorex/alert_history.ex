@@ -70,6 +70,18 @@ defmodule Monitorex.AlertHistory do
     GenServer.call(__MODULE__, {:snooze, timestamp, snooze_seconds})
   end
 
+  @doc false
+  # The `{alert_name, host}` pairs that must not fire at the time `now`. Reads the time
+  # and not only the status, because snoozes expire in the cleanup cycle.
+  @spec snoozed(integer()) :: MapSet.t({String.t(), String.t()})
+  def snoozed(now) do
+    entries = with_table(fn -> :ets.tab2list(@table) end) || []
+
+    for {_id, entry} <- entries, snoozed?(entry, now), into: MapSet.new() do
+      {entry.alert_name, entry.host}
+    end
+  end
+
   @doc """
   Re-evaluate snoozed alerts: any whose snooze has expired become `:firing` again.
   Called automatically by the AlertHistory cleanup cycle.
@@ -79,7 +91,11 @@ defmodule Monitorex.AlertHistory do
     GenServer.call(__MODULE__, :expire_snoozes)
   end
 
-  @doc "Clear old entries beyond `:max_alert_history` (default 1_000)."
+  @doc """
+  Clear old entries beyond `:max_alert_history` (default 1_000).
+
+  Snoozed entries are kept, because they silence their alert.
+  """
   @spec trim() :: :ok
   def trim do
     GenServer.call(__MODULE__, :trim)
@@ -163,6 +179,8 @@ defmodule Monitorex.AlertHistory do
 
   # ── Private ──
 
+  defp snoozed?(entry, now), do: entry.status == :snoozed and entry.snoozed_until > now
+
   defp do_expire_snoozes do
     now = System.system_time(:second)
 
@@ -190,6 +208,7 @@ defmodule Monitorex.AlertHistory do
       keys =
         :ets.foldl(
           fn
+            {_key, %{status: :snoozed}}, acc -> acc
             {key, _}, acc when length(acc) < to_delete -> [key | acc]
             _, acc -> acc
           end,

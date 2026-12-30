@@ -8,6 +8,7 @@ defmodule Monitorex.StorageReadersTest do
 
   alias Monitorex.AlertHistory
   alias Monitorex.Alerts
+  alias Monitorex.Collector
   alias Monitorex.Event
   alias Monitorex.Health
   alias Monitorex.PrometheusExporter
@@ -49,12 +50,14 @@ defmodule Monitorex.StorageReadersTest do
       on_exit(fn -> Application.delete_env(:monitorex, :alerts) end)
 
       for _ <- 1..20 do
-        unquote(backend).record_event(
+        Collector.handle_event(
           outbound(host: host, path: "/e", status: 500, status_class: :server_error)
         )
 
-        unquote(backend).record_event(inbound(path: "/r", consumer: "c1"))
+        Collector.handle_event(inbound(path: "/r", consumer: "c1"))
       end
+
+      :sys.get_state(Collector)
 
       # The running Collector may have evaluated the rule first
       Alerts.evaluate()
@@ -94,9 +97,14 @@ defmodule Monitorex.StorageReadersTest do
       Enum.any?(AlertHistory.list_history(limit: 500), &(&1.host == host))
     end
 
-    for _ <- 1..9, do: ETS.record_event(outbound(host: host, path: "/", duration_ms: 500.0))
+    record = fn ->
+      Collector.handle_event(outbound(host: host, path: "/", duration_ms: 500.0))
+      :sys.get_state(Collector)
+    end
+
+    for _ <- 1..9, do: record.()
     refute alert?.()
-    ETS.record_event(outbound(host: host, path: "/", duration_ms: 500.0))
+    record.()
     assert alert?.()
   end
 end

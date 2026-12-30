@@ -18,6 +18,7 @@ defmodule Monitorex.Collector do
   require Logger
 
   alias Monitorex.Alerts
+  alias Monitorex.Alerts.Window
   alias Monitorex.Collector.Handlers
   alias Monitorex.Event
   alias Monitorex.Storage
@@ -88,6 +89,7 @@ defmodule Monitorex.Collector do
 
     if new_event?(event, state.dedup) do
       with_storage(:record_event, fn backend -> backend.record_event(event) end)
+      Window.record(event)
     end
 
     {:noreply, state}
@@ -338,8 +340,15 @@ defmodule Monitorex.Collector do
     with_storage(:prune, fn backend -> backend.prune() end)
     prune_dedup(state.dedup)
 
-    # Evaluate alert thresholds
+    evaluate_alerts()
+  end
+
+  # A failure here must not stop the Collector, because its tables would be lost
+  defp evaluate_alerts do
     Alerts.evaluate()
+  catch
+    kind, reason ->
+      Failures.warn(:alerts, "alert evaluation failed: " <> Exception.format_banner(kind, reason))
   end
 
   # ── Health check ──
