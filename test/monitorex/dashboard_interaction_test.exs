@@ -355,6 +355,9 @@ defmodule Monitorex.DashboardInteractionTest do
       assert cells(view, "Error Rate") == ["50.0%"]
       assert card(open("/host/api.example.com"), "Error Rate") == "50.0%"
       assert card(open("/route/GET%3A%2Fr"), "Error Rate") == "50.0%"
+
+      for status <- [200, 200, 200, 500], do: inbound(consumer: "one-in-four", status: status)
+      assert "25.0%" in cells(open("/inbound_consumers"), "Error Rate")
     end
   end
 
