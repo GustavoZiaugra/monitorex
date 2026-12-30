@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+## 0.9.2 (2026-12-29)
+
+### Security
+
+- Fixed an SQL injection in the optional SQLite storage backend. The
+  `status_class`, `consumer`, and `route` filters, which the REST API reads from
+  the query string without authentication, are now bound parameters. The default
+  ETS backend was not affected.
+- The REST API no longer converts the `status_class` parameter to an atom. Atoms
+  are never freed, so repeated requests could stop the VM.
+- Raised dependency floors to versions without known advisories:
+  - `mint >= 1.12.2`: CVE-2026-144982 (CRITICAL), CVE-2026-140329 (HIGH),
+    -134902, -142018, -143856, -144881, and -155482.
+  - `phoenix >= 1.8.18`: CVE-2026-121807 (HIGH).
+  - `phoenix_live_view >= 1.2.17`: CVE-2026-134907 (HIGH), -144442, -147458, and
+    -144882.
+  - `plug >= 1.20.5`: CVE-2026-130409 and -135639 (HIGH). The lockfile uses
+    1.21.0, which also fixes CVE-2026-155471 (LOW).
+  - `hackney >= 4.14.0` (optional): CVE-2026-141131, -147783, and -150083 (HIGH).
+- Updated the lockfile for advisories in `db_connection` 2.10.3 (HIGH) and `hpax`
+  1.1.1.
+
+### Fixed
+
+- Requests that fail without a response, such as refused connections and
+  timeouts, now count as errors in host, endpoint, route, and consumer
+  statistics and in `/api/metrics`. An unreachable host used to show a 0% error
+  rate, so `:error_rate` alerts did not fire for it.
+- With the SQLite backend, a `route` filter that is not a `METHOD:/path` key
+  returns no events instead of raising.
+
+### Changed
+
+- `igniter` 0.9 is now supported alongside 0.8.5+.
+- Added `Monitorex.Event.error?/1`.
+- Updated dependencies: `bandit` 1.16.0, `exqlite` 0.44.0, `hackney` 4.15.0,
+  `lazy_html` 0.1.17, `meck` 1.2.2, `phoenix` 1.8.19, `phoenix_live_view` 1.2.18,
+  and transitive dependencies.
+- Tests now run real Finch and Hackney requests and every mounted dashboard
+  route.
+
+### Upgrade notes
+
+- Error rates can rise after upgrading, because failed connections are now
+  counted. Review `:error_rate` alert thresholds.
+
 ## 0.9.1 (2026-11-23)
 
 ### Security
