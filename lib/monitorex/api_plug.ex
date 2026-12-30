@@ -193,7 +193,8 @@ defmodule Monitorex.ApiPlug do
 
   defp window_stats(host, window_secs) do
     now = System.system_time(:microsecond)
-    cutoff = now - window_secs * 1_000_000
+    # The client chooses the window, and SQLite cannot take every number
+    cutoff = (now - window_secs * 1_000_000) |> max(0) |> min(now)
     filters = if host, do: [since: cutoff, host: host], else: [since: cutoff]
 
     requests = Storage.count_recent_outbound(filters)
@@ -221,7 +222,7 @@ defmodule Monitorex.ApiPlug do
     max_recent = Application.get_env(:monitorex, :max_recent, 500)
     stored = Storage.count_recent_outbound()
 
-    with Storage.ETS <- Application.get_env(:monitorex, :storage_backend, Storage.ETS),
+    with Storage.ETS <- Storage.backend(),
          true <- stored > 0 and stored >= max_recent,
          [%{timestamp: oldest}] when is_integer(oldest) and oldest > cutoff <-
            Storage.list_recent_outbound(limit: 1, offset: stored - 1) do

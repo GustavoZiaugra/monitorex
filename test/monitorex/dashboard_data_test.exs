@@ -113,6 +113,10 @@ defmodule Monitorex.DashboardDataTest do
                    api(port, "/metrics?" <> query)
         end
 
+        for window <- [huge, "9223372036854775807", "-#{huge}", "-5", "0"] do
+          assert {%{"total_requests" => 60}, _} = api(port, "/metrics?window=#{window}")
+        end
+
         assert BrowserClient.get(port, "/monitoring/api/events/#{huge}").status == 404
       end
 
@@ -258,6 +262,15 @@ defmodule Monitorex.DashboardDataTest do
     assert_in_delta data["rps"], 10, 2
 
     assert {%{"window_covered_seconds" => 5}, _} = api(port, "/metrics?window=5")
+  end
+
+  test "the request rate is the one of the backend that is in use", %{port: port} do
+    # Without the exqlite dependency, SQLite is not available and ETS takes its place
+    configure(:storage_backend, Monitorex.Storage.NotInstalled)
+    configure(:max_recent, 10)
+    for _ <- 1..10, do: outbound()
+
+    assert {%{"window_covered_seconds" => 1, "rps" => 10.0}, _} = api(port, "/metrics")
   end
 
   test "exports show the library that made the request", %{port: port} do
