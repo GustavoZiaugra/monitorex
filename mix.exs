@@ -4,7 +4,7 @@ defmodule Monitorex.MixProject do
   def project do
     [
       app: :monitorex,
-      version: "0.9.1",
+      version: "0.9.2",
       elixir: "~> 1.15",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -96,9 +96,13 @@ defmodule Monitorex.MixProject do
 
   defp deps do
     [
-      {:phoenix, "~> 1.8"},
-      {:phoenix_live_view, "~> 1.2"},
-      {:igniter, "~> 0.9.0", optional: true},
+      # CVE-2026-121807
+      {:phoenix, "~> 1.8 and >= 1.8.18"},
+      # CVE-2026-134907 / -144442 / -144882 / -147458
+      {:phoenix_live_view, "~> 1.2 and >= 1.2.17"},
+      # CVE-2026-130409 / -135639
+      {:plug, ">= 1.20.5 and < 2.0.0"},
+      {:igniter, "~> 0.8.5 or ~> 0.9.0", optional: true},
       {:telemetry, "~> 1.4"},
       {:jason, "~> 1.4"},
       {:esbuild, "~> 0.10.0", runtime: false},
@@ -110,9 +114,9 @@ defmodule Monitorex.MixProject do
       # Security floors for transitive dependencies. Optional so they don't
       # force an HTTP client / crypto stack on consumers; the version floor
       # still applies when another dependency (Phoenix, Finch, Req) pulls them.
-      # CVE-2026-82728 / -82729 / -82672 / -91043 / -92103 / -94194.
-      # 1.10.2 is the first release with the full HTTP/1 timeout fix set.
-      {:mint, ">= 1.10.2 and < 2.0.0", optional: true},
+      # 1.12.0 fixes CVE-2026-144982 (hostname check bypass), -140329, -134902,
+      # -142018, -143856 and -144881; 1.12.2 fixes CVE-2026-155482.
+      {:mint, ">= 1.12.2 and < 2.0.0", optional: true},
       # Finch 0.23.0 can return a timed-out HTTP/1 connection to its pool when
       # Mint 1.11.0 is resolved; 0.24.0 handles the closed connection correctly.
       {:finch, ">= 0.24.0 and < 1.0.0", optional: true},
@@ -123,7 +127,8 @@ defmodule Monitorex.MixProject do
       {:ex_doc, "~> 0.40.1", runtime: false},
       {:credo, "~> 1.7", only: :dev, runtime: false},
       {:dialyxir, "~> 1.4", only: :dev, runtime: false},
-      {:hackney, "~> 4.5", optional: true},
+      # CVE-2026-141131 / -147783 / -150083
+      {:hackney, "~> 4.14", optional: true},
       {:gen_smtp, "~> 1.2", optional: true},
       {:exqlite, "~> 0.29", optional: true},
       {:meck, "~> 1.2", only: :test}
