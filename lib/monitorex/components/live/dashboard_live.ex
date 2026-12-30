@@ -19,6 +19,7 @@ defmodule Monitorex.DashboardLive do
   """
   use Phoenix.LiveView
 
+  alias Monitorex.Authentication
   alias Monitorex.Components.Live
   alias Monitorex.Components.Live.Helpers
 
@@ -57,10 +58,14 @@ defmodule Monitorex.DashboardLive do
   def handle_info(:refresh, socket) do
     Process.send_after(self(), :refresh, 2000)
 
-    # Runs update/2 of the page, which queries the storage again. The assigns of
-    # this LiveView do not change, so rendering alone would do nothing.
-    send_update(self(), socket.assigns.page, Map.put(socket.assigns.page_assigns, :id, "page"))
-    {:noreply, socket}
+    with_access(socket, fn socket ->
+      page_assigns = put_read_only(socket.assigns.page_assigns, socket)
+
+      # Runs update/2 of the page, which queries the storage again. The assigns of
+      # this LiveView do not change, so rendering alone would do nothing.
+      send_update(self(), socket.assigns.page, Map.put(page_assigns, :id, "page"))
+      assign(socket, :page_assigns, page_assigns)
+    end)
   end
 
   @impl true
@@ -73,7 +78,7 @@ defmodule Monitorex.DashboardLive do
   # while the visitor types
   @impl true
   def handle_info({:patch, path}, socket) do
-    {:noreply, push_patch(socket, to: navigate_to(socket, path))}
+    with_access(socket, &push_patch(&1, to: navigate_to(&1, path)))
   end
 
   @impl true
@@ -118,6 +123,14 @@ defmodule Monitorex.DashboardLive do
   @doc false
   def build_page_assigns(params, _page_name) do
     Helpers.page_params(params)
+  end
+
+  # An open page must not show new data to a user whose access has ended
+  defp with_access(socket, fun) do
+    case Authentication.check_access(socket) do
+      {:cont, socket} -> {:noreply, fun.(socket)}
+      {:halt, socket} -> {:noreply, socket}
+    end
   end
 
   defp resolve_and_assign(socket, params) do

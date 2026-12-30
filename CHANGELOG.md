@@ -103,7 +103,8 @@ Alerts, metrics and health check:
 Dashboard:
 
 - Open pages update every 2 seconds, as documented. The timer ran, but the page
-  never queried the storage again.
+  never queried the storage again. Each update also asks `resolve_access/1` of the
+  configured resolver, so that a user whose access has ended does not see new data.
 - Pagination works. Page 2 of the recent feeds opened the outbound overview, and
   page 2 of a host or route page crashed.
 - The node, host, consumer, and route filters work in the browser. They were not

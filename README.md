@@ -243,8 +243,8 @@ The resolver protects the dashboard pages and the CSV/JSON exports. It does **no
 use a plug in the pipeline.
 
 `resolve_user/1` runs when a page is requested. A page that is already open keeps its user until it
-is loaded again, so look up the current state of the user in `resolve_access/1` if a logout must
-take effect sooner.
+is loaded again. `resolve_access/1` runs again with each update of the page, every 2 seconds, so look
+up the current state of the user there if a logout must take effect sooner.
 
 ### Consumer Identification
 

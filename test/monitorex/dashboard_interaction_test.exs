@@ -490,6 +490,55 @@ defmodule Monitorex.DashboardInteractionTest do
     assert cells(open("/"), "Client") == ["finch"]
   end
 
+  describe "an open page of a user whose access changes" do
+    setup do
+      configure(:resolver, BrowserApp.SwitchResolver)
+      configure(:browser_app_access, :all)
+    end
+
+    test "is left when the access is withdrawn", %{port: port} do
+      view = open("/")
+      timeline = open("/timeline")
+      {:ok, browser} = BrowserClient.join(port, "/monitoring")
+
+      configure(:browser_app_access, {:forbidden, "/login"})
+      outbound(host: "new.example.com")
+
+      # The timer of the page sends this message
+      send(view.pid, :refresh)
+      assert_redirect(view, "/login")
+      timeline |> element("#timeline-search-form") |> render_change(%{"search" => "new"})
+      assert_redirect(timeline, "/login")
+
+      redirect = BrowserClient.await_push(browser, "redirect", 5_000)
+      assert redirect =~ "/login"
+    end
+
+    test "loses and gets the actions of the alerts page" do
+      Monitorex.AlertHistory.record_alert(%{
+        id: 1,
+        alert_name: "R",
+        host: "a.example.com",
+        metric: :error_rate,
+        value: 1.0,
+        threshold: 0.5,
+        reason: "r",
+        timestamp: 1_700_000_000,
+        status: :firing
+      })
+
+      view = open("/alerts")
+      assert has_element?(view, ".btn-ack")
+
+      for {access, actions?} <- [{:read_only, false}, {:all, true}] do
+        configure(:browser_app_access, access)
+        send(view.pid, :refresh)
+        render(view)
+        assert {access, actions?} == {access, has_element?(view, ".btn-ack")}
+      end
+    end
+  end
+
   test "access is checked on each navigation" do
     outbound()
     configure(:resolver, BrowserApp.SwitchResolver)

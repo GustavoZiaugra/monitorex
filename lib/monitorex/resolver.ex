@@ -34,8 +34,9 @@ defmodule Monitorex.Resolver do
 
   `resolve_user/1` runs when a page is requested. An open page keeps its user
   until it is loaded again, also after a logout in another tab.
-  `resolve_access/1` runs each time the page connects or navigates. To react to a
-  logout or a blocked account sooner, look up the current state there.
+  `resolve_access/1` runs each time the page connects or navigates, and every 2
+  seconds while the page is open. To react to a logout or a blocked account, look up
+  the current state there. It should be fast.
   """
 
   @doc """
