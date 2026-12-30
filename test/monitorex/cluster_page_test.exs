@@ -280,5 +280,31 @@ defmodule Monitorex.ClusterPageTest do
 
       assert ClusterPage.count_recent_outbound() == 8
     end
+
+    # Each node has every second event, newest first
+    test "pages of recent events continue where the previous page ended" do
+      Application.put_env(:monitorex, :cluster_mode, :cluster)
+      mock_cluster()
+
+      :meck.expect(Monitorex.Cluster, :fetch_from_all_nodes, fn _function, [opts] ->
+        for {node, parity} <- [node_a: 0, node_b: 1] do
+          events = for i <- 20..1//-1, rem(i, 2) == parity, do: %{timestamp: i}
+          {node, events |> Enum.drop(opts[:offset] || 0) |> Enum.take(opts[:limit])}
+        end
+      end)
+
+      for list <- [&ClusterPage.list_recent_outbound/1, &ClusterPage.list_recent_inbound/1] do
+        pages = for offset <- [0, 5, 10, 15], do: list.(limit: 5, offset: offset)
+        assert pages |> List.flatten() |> Enum.map(& &1.timestamp) == Enum.to_list(20..1//-1)
+      end
+    end
+
+    test "merged hosts have what the overview and the API show" do
+      Application.put_env(:monitorex, :cluster_mode, :cluster)
+      insert_outbound_event(source: :finch)
+
+      assert [%{client: :finch, last_seen: last_seen}] = ClusterPage.list_hosts()
+      assert is_integer(last_seen)
+    end
   end
 end

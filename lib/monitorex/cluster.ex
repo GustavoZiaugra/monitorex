@@ -195,6 +195,7 @@ defmodule Monitorex.Cluster do
 
     %{
       host: first.host,
+      client: Enum.find_value(items, & &1[:client]),
       requests: total_requests,
       errors: total_errors,
       error_rate: if(total_requests > 0, do: total_errors / total_requests, else: 0.0),
@@ -203,6 +204,7 @@ defmodule Monitorex.Cluster do
       p50: weighted_percentile(items, :p50),
       p95: weighted_percentile(items, :p95),
       p99: weighted_percentile(items, :p99),
+      last_seen: items |> Enum.map(&(&1[:last_seen] || 0)) |> Enum.max(),
       node: Enum.map(items, & &1.node)
     }
   end
