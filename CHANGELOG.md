@@ -11,8 +11,9 @@
   `http_dashboard/1` sets their path, enables them without the REST API, or disables them.
 - `Monitorex.Storage.list_endpoints/0`, and an optional callback of the same name for
   storage backends.
-- The health check returns `storage_backend` and `stored_events`, `/metrics` of the REST
-  API returns `window_covered_seconds`, and hosts and routes have a `:last_seen`.
+- The health check returns `storage_backend`, `stored_events` and `storage_ok`. Its status
+  is `degraded` while the backend cannot store events. `/metrics` of the REST API returns
+  `window_covered_seconds`, and hosts and routes have a `:last_seen`.
 
 ### Fixed
 

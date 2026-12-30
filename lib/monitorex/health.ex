@@ -9,7 +9,8 @@ defmodule Monitorex.Health do
   ## Status
 
     * `:healthy` — the Collector runs and keeps up
-    * `:degraded` — more than 1,000 messages wait in its queue
+    * `:degraded` — more than 1,000 messages wait in its queue, or the storage backend
+      failed the last time it was used, so events are being lost
     * `:unhealthy` — the Collector does not run, or more than 10,000 messages wait
 
   ## Usage
@@ -33,12 +34,14 @@ defmodule Monitorex.Health do
   The `:status` field is one of `:healthy`, `:degraded`, or `:unhealthy`.
   `:stored_events` counts the events of the configured storage backend. The ETS
   tables stay empty with any other backend than `Monitorex.Storage.ETS`.
+  `:storage_ok` is `false` while the backend cannot store events, for example because
+  the SQLite database cannot be opened or is locked. The log has the reason.
   """
   def check do
-    {collector_alive, msg_queue, uptime} = collector_info()
+    {collector_alive, msg_queue, uptime, storage_ok} = collector_info()
 
     ets_sizes = ets_table_sizes()
-    status = compute_status(collector_alive, msg_queue)
+    status = compute_status(collector_alive, msg_queue, storage_ok)
 
     %{
       status: status,
@@ -48,6 +51,7 @@ defmodule Monitorex.Health do
       ets_table_sizes: ets_sizes,
       total_ets_memory_words: total_ets_memory(ets_sizes),
       storage_backend: inspect(Storage.backend()),
+      storage_ok: storage_ok,
       stored_events: %{
         outbound: Storage.count_recent_outbound(),
         inbound: Storage.count_recent_inbound()
@@ -76,16 +80,18 @@ defmodule Monitorex.Health do
          [message_queue_len: queue, dictionary: dictionary] <-
            Process.info(pid, [:message_queue_len, :dictionary]) do
       now = System.monotonic_time(:second)
-      {true, queue, now - Keyword.get(dictionary, :monitorex_started_at, now)}
+      uptime = now - Keyword.get(dictionary, :monitorex_started_at, now)
+      {true, queue, uptime, Keyword.get(dictionary, :monitorex_storage_ok, true)}
     else
-      nil -> {false, 0, 0}
+      nil -> {false, 0, 0, false}
     end
   end
 
-  defp compute_status(false, _msg_queue), do: :unhealthy
-  defp compute_status(true, msg_queue) when msg_queue > 10_000, do: :unhealthy
-  defp compute_status(true, msg_queue) when msg_queue > 1_000, do: :degraded
-  defp compute_status(true, _msg_queue), do: :healthy
+  defp compute_status(false, _msg_queue, _storage_ok), do: :unhealthy
+  defp compute_status(true, msg_queue, _storage_ok) when msg_queue > 10_000, do: :unhealthy
+  defp compute_status(true, msg_queue, _storage_ok) when msg_queue > 1_000, do: :degraded
+  defp compute_status(true, _msg_queue, false), do: :degraded
+  defp compute_status(true, _msg_queue, true), do: :healthy
 
   defp total_ets_memory(_ets) do
     Enum.reduce(@tables, 0, fn table, acc ->
