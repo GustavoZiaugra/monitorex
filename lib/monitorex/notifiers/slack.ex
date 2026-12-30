@@ -7,7 +7,7 @@ defmodule Monitorex.Notifiers.Slack do
 
   @behaviour Monitorex.Notifier
 
-  require Logger
+  alias Monitorex.Notifiers.HTTP
 
   @impl true
   def notify(alert, url) when is_binary(url) do
@@ -29,21 +29,7 @@ defmodule Monitorex.Notifiers.Slack do
       ]
     }
 
-    headers = [{"content-type", "application/json"}]
-    body = Jason.encode!(payload)
-
-    case :hackney.post(url, headers, body, [:with_body, timeout: 10_000, recv_timeout: 10_000]) do
-      {:ok, status, _headers, _body} when status in 200..299 ->
-        :ok
-
-      {:ok, status, _headers, resp_body} ->
-        Logger.warning("Slack notifier returned #{status}: #{resp_body}")
-        {:error, {:http_error, status}}
-
-      {:error, reason} ->
-        Logger.warning("Slack notifier failed: #{inspect(reason)}")
-        {:error, reason}
-    end
+    HTTP.post_json(url, payload, "Slack")
   end
 
   defp format_value(v) when is_float(v), do: :erlang.float_to_binary(v, decimals: 4)
