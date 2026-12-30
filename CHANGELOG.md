@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- With `clients: [:tesla, :finch]`, a request of Tesla on Finch is counted once. It
+  was always counted twice. The `:finch` event is kept.
+- Inbound requests that raise, throw, or exit in a controller are recorded, with the
+  status that Phoenix sends. They were missing. The error of the event is only the
+  name of the exception, because its message can quote headers and parameters.
+- Tesla requests that fail to connect count as errors. They looked like successful
+  requests without a status.
+- An event that cannot be recorded no longer stops the monitoring of all outbound
+  requests until the next health check. This happened with streamed responses that
+  collect decoded items or keep the headers in a map. Such events are now recorded,
+  and any other failure is logged at most once a minute.
+- Streamed responses are recorded with their status and headers, so HTTP errors count:
+  Req with `into: collectable`, and `Finch.stream/5` on HTTP/1 with any accumulator.
+- Tesla events show the request headers that were sent. They showed the response
+  headers. The usual headers are redacted.
+- Tesla events have request and response bodies, if body storage is enabled or the
+  request is slow. The documentation now says that inbound events have no bodies.
+- A request through a forwarded Phoenix router is counted once.
+- Paths of Finch and Req requests are grouped like those of Tesla, so `/users/1` and
+  `/users/2` are one endpoint, `/users/:id`. The URL of the event keeps the real path.
+- Words of 8 letters or more, such as `/customers`, are no longer grouped as
+  `/:token`. A token must have a digit.
+- `:max_endpoints_per_host` (default 200) works. It had no effect. Further paths of a
+  host are counted as `/:other`.
+
+### Upgrade notes
+
+- Request counts can fall and error rates can rise, because duplicates are gone and
+  failures are counted. Review the thresholds of your alerts.
+- Outbound endpoints can have other names than before. Rows of the SQLite backend
+  keep the old ones.
+
 ## 0.9.4 (2026-12-29)
 
 ### Security

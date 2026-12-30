@@ -30,7 +30,7 @@ Monitorex monitors outbound (Tesla, Finch/Req) and inbound (Phoenix) HTTP traffi
 - **Alert webhooks** — configurable thresholds (error_rate, host_down, high_latency) with debounced dispatch
 - **CSV/JSON export** — download any dashboard view as `.csv` or `.json`
 - **REST API** — programmatic access to hosts, routes, events, and metrics via JSON endpoints
-- **Slow request tracing** — automatic capture of request/response bodies for requests exceeding a latency threshold
+- **Slow request tracing** — separate history of requests exceeding a latency threshold, with the request/response bodies of outbound ones
 - **Alert Center** — live alerts page with firing status, history, acknowledge, and snooze controls
 - **Alert History** — GenServer-backed ETS storage for alert records with lifecycle management
 - **Native notifications** — Slack, Discord, and Email notifiers with debounced dispatch
@@ -181,7 +181,7 @@ Available sources: `:tesla`, `:finch`, `:req`, `:phoenix`. Only attach the sourc
 
 > **ℹ️ Req users: use the `:finch` source.** Req runs on Finch, so `:finch` captures Req traffic with full request/response details. The legacy `:req` source requires the third-party `req_telemetry` package, which pins Req 0.5 (the line affected by CVE-2026-49755); prefer `:finch` for Req 0.6+.
 >
-> Async Req streams (`into: :self`) are captured on HTTP/1 pools. Finch does not emit a request-level event for HTTP/2 async requests, so those remain outside the dashboard.
+> Async Req streams (`into: :self`) are captured on HTTP/1 pools. Finch does not emit a request-level event for HTTP/2 async requests, so those remain outside the dashboard. A `Finch.stream/5` call on an HTTP/2 pool is recorded without a status, unless its accumulator is a map with a `:status`.
 
 ### Inbound path filtering
 
@@ -266,6 +266,24 @@ Enable dedup by listing both clients:
 config :monitorex, :clients, [:tesla, :finch]
 ```
 
+The `:finch` event is the one that is kept, because it has the complete URL and headers. If a
+middleware of Tesla retries or follows a redirect, each request that is sent counts. Streamed
+responses (`response: :stream`) are kept as a `:tesla` event. The request must run
+`Tesla.Middleware.Telemetry`.
+
+### Endpoint Grouping
+
+Outbound requests are counted per host and path, with IDs and tokens in the path replaced:
+`/users/1` and `/users/2` are both `/users/:id`. See `Monitorex.UrlNormalizer`.
+
+```elixir
+# Your own patterns for a path segment, checked first
+config :monitorex, :url_normalizer_patterns, [{~r/\A[A-Z]{2}\d{4}\z/, ":product_code"}]
+
+# Further paths of a host are counted together as "/:other" (default: 200, 0 for no limit)
+config :monitorex, :max_endpoints_per_host, 200
+```
+
 ### Request/Response Detail Capture
 
 Monitorex can capture HTTP headers and bodies for detailed inspection.
@@ -313,6 +331,11 @@ config :monitorex, :max_body_bytes, 10_000
 
 Slow requests (past `:slow_request_threshold_ms`) capture bodies even when this is disabled.
 
+Bodies are captured for **outbound** requests of the `:finch` and `:tesla` sources. Phoenix does not
+keep the bodies of inbound requests, so inbound events have none, slow or not. A body that was
+streamed or already decoded is not captured either: with Tesla, put `Tesla.Middleware.Telemetry`
+last, after the middleware that encodes and decodes JSON.
+
 ### Memory Management
 
 To prevent unbounded ETS growth in production, Monitorex caps aggregate tables and prunes stale entries:
@@ -334,7 +357,7 @@ config :monitorex, :endpoint_ttl, :timer.hours(1)
 
 ### Slow Request Tracing
 
-Monitorex can automatically flag and retain detailed traces for slow requests. When a request exceeds the configured threshold, full request/response bodies are captured even if body storage is globally disabled — providing debugging data without the memory overhead of storing all bodies.
+Monitorex can automatically flag and retain detailed traces for slow requests. When a request exceeds the configured threshold, full request/response bodies of outbound requests are captured even if body storage is globally disabled — providing debugging data without the memory overhead of storing all bodies.
 
 ```elixir
 # Latency threshold in milliseconds (default: 2_000)

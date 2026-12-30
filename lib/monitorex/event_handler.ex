@@ -685,22 +685,35 @@ defmodule Monitorex.EventHandler do
   def handle_req_event(_event_name, _measurements, _metadata, _config), do: nil
 
   @doc """
-  Handles a Phoenix telemetry event (`[:phoenix, :router_dispatch, :stop]`).
+  Handles a Phoenix telemetry event (`[:phoenix, :router_dispatch, :stop]` or
+  `[:phoenix, :router_dispatch, :exception]`).
 
   Parses the metadata and measurements into a `Monitorex.Event` struct with
   source `:phoenix` and direction `:inbound`.
 
   The consumer is extracted via `ConsumerIdentifier.identify/1`.
 
+  A request that raises gets the status that `Plug.Exception` gives to the
+  exception, which is the one that Phoenix sends. An exit or a throw is a 500.
+  Phoenix emits no event when a plug in a pipeline of the router raises, or when no
+  route matches. The error of the event is the name of the exception.
+
   If the application config key `:inbound_path_prefixes` is set to a list of
   path prefixes, only requests whose path starts with one of the prefixes
   produce an event.  Returns `nil` (i.e. the event is filtered) when no
   prefix matches.
 
+  Also returns `nil` for a forwarded route whose router has already recorded the
+  request, see `handle_phoenix_start_event/4`.
+
+  Phoenix does not keep the bodies of a request, so the event has none.
+
   ## Telemetry metadata shape
 
       %{
-        conn: %Plug.Conn{}
+        conn: %Plug.Conn{},
+        kind: :error | :exit | :throw,
+        reason: term()
       }
 
   """
@@ -710,42 +723,92 @@ defmodule Monitorex.EventHandler do
           metadata :: map(),
           config :: keyword()
         ) :: Event.t() | nil
-  def handle_phoenix_event([:phoenix, :router_dispatch, :stop], measurements, metadata, _config) do
+  def handle_phoenix_event([:phoenix, :router_dispatch, name], measurements, metadata, _config)
+      when name in [:stop, :exception] do
     conn = metadata.conn
-    path = conn.request_path
-
     inbound_path_prefixes = Application.get_env(:monitorex, :inbound_path_prefixes, nil)
 
-    if accepts_path?(path, inbound_path_prefixes) do
-      req_headers = redact_headers_from_metadata(conn.req_headers)
-      resp_headers = redact_headers_from_metadata(conn.resp_headers)
+    if accepts_path?(conn.request_path, inbound_path_prefixes) and
+         not recorded_by_inner_router?(metadata) do
+      Process.put(:monitorex_phoenix_recorded, true)
 
-      tag_slow_request(
-        %Event{
-          source: :phoenix,
-          direction: :inbound,
-          method: conn.method,
-          host: conn.host,
-          path: path,
-          full_url: conn.request_path,
-          status: conn.status,
-          status_class: Event.classify_status(conn.status),
-          duration_ms: Event.duration_ms(measurements.duration),
-          consumer: ConsumerIdentifier.identify(conn),
-          timestamp: System.system_time(:microsecond),
-          dedup_key: {self(), System.monotonic_time()},
-          request_headers: req_headers,
-          response_headers: resp_headers,
-          request_body: maybe_store_body(metadata[:request_body], :request),
-          response_body: maybe_store_body(metadata[:response_body], :response)
-        },
-        metadata
-      )
+      name
+      |> build_phoenix_event(measurements, metadata)
+      |> tag_slow_request(metadata)
     end
   end
 
   # Catch-all for unexpected Phoenix telemetry events
   def handle_phoenix_event(_event_name, _measurements, _metadata, _config), do: nil
+
+  @doc """
+  Notes the start of a dispatch by a Phoenix router, in the calling process.
+
+  With `forward "/admin", AdminRouter`, both routers emit events for the same
+  request. The inner one finishes first and is recorded. The outer one is only
+  recorded if no inner router did it, because the route leads to another plug, or
+  because the inner router found no route or failed in a pipeline.
+  """
+  def handle_phoenix_start_event(
+        [:phoenix, :router_dispatch, :start],
+        _measurements,
+        _metadata,
+        _config
+      ) do
+    # Left by an earlier request on the same connection
+    Process.delete(:monitorex_phoenix_recorded)
+    :ok
+  end
+
+  def handle_phoenix_start_event(_event_name, _measurements, _metadata, _config), do: :ok
+
+  defp recorded_by_inner_router?(metadata) do
+    is_map_key(metadata, :forward) and Process.get(:monitorex_phoenix_recorded, false)
+  end
+
+  defp build_phoenix_event(name, measurements, %{conn: conn} = metadata) do
+    {status, resp_headers, error} =
+      case name do
+        :stop -> {conn.status, conn.resp_headers, nil}
+        :exception -> phoenix_exception(metadata)
+      end
+
+    %Event{
+      source: :phoenix,
+      direction: :inbound,
+      method: conn.method,
+      host: conn.host,
+      path: conn.request_path,
+      full_url: conn.request_path,
+      status: status,
+      status_class: Event.classify_status(status),
+      duration_ms: Event.duration_ms(measurements.duration),
+      consumer: ConsumerIdentifier.identify(conn),
+      timestamp: System.system_time(:microsecond),
+      dedup_key: {self(), System.monotonic_time()},
+      error: error,
+      request_headers: redact_headers_from_metadata(conn.req_headers),
+      response_headers: redact_headers_from_metadata(resp_headers),
+      request_body: maybe_store_body(metadata[:request_body], :request),
+      response_body: maybe_store_body(metadata[:response_body], :response)
+    }
+  end
+
+  defp phoenix_exception(metadata) do
+    reason =
+      case metadata[:reason] do
+        %Plug.Conn.WrapperError{reason: reason} -> reason
+        reason -> reason
+      end
+
+    # Only the name, because the message can quote the parameters of the request
+    if metadata[:kind] in [nil, :error] do
+      name = inspect(Exception.normalize(:error, reason).__struct__)
+      {Plug.Exception.status(reason), nil, name}
+    else
+      {500, nil, to_string(metadata.kind)}
+    end
+  end
 
   # ── private helpers ──
 

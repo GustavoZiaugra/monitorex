@@ -46,6 +46,15 @@ defmodule Monitorex.Collector.Handlers do
     record(&EventHandler.handle_phoenix_event/4, [event_name, measurements, metadata, config])
   end
 
+  def phoenix_start(event_name, measurements, metadata, config) do
+    record(&EventHandler.handle_phoenix_start_event/4, [
+      event_name,
+      measurements,
+      metadata,
+      config
+    ])
+  end
+
   defp record(handler, args) do
     case apply(handler, args) do
       nothing when nothing in [nil, :ok] -> :ok

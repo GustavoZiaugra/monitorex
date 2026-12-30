@@ -253,6 +253,7 @@ defmodule Monitorex.Collector do
 
   defp source_handlers(:phoenix) do
     [
+      {:phoenix_start, [:phoenix, :router_dispatch, :start], &Handlers.phoenix_start/4},
       {:phoenix, [:phoenix, :router_dispatch, :stop], &Handlers.phoenix/4},
       {:phoenix_exception, [:phoenix, :router_dispatch, :exception], &Handlers.phoenix/4}
     ]
