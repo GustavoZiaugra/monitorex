@@ -109,12 +109,12 @@ inbound_recent:   ≈ 490 * min(events, max_recent_inbound)   bytes
 ### Notes
 
 - Duration samples (`outbound_duration_samples`, `inbound_duration_samples`)
-  are transient — they accumulate during a cleanup interval and are **cleared**
-  after percentile computation.  Their peak size depends on the cleanup
-  interval duration: shorter intervals = fewer samples per batch.
+  accumulate during a cleanup interval, which then keeps the newest 200 of each
+  host and route.  Percentiles are computed from these.  The peak size depends on
+  the cleanup interval duration: shorter intervals = fewer samples per batch.
 
-- The dedup table (`monitorex_dedup`) is bounded by `dedup_ttl` (default 60s)
-  and grows only when both Tesla and Finch are active as clients.
+- The dedup table (`monitorex_dedup`) is bounded by `dedup_ttl` (default 60 seconds)
+  and grows only with outbound requests, when both Tesla and Finch are active as clients.
 
 ---
 
@@ -126,7 +126,7 @@ inbound_recent:   ≈ 490 * min(events, max_recent_inbound)   bytes
 | `max_recent_inbound` | 500 | 200 – 20,000 | Same as above, for inbound |
 | `cleanup_interval_ms` | 5,000 | 1,000 – 30,000 | Lower = fresher percentiles, more CPU. Higher = less CPU, more duration samples buffered |
 | `endpoint_ttl` | 1 hour | 10 min – 24 hours | Controls how long stale hosts/routes survive. Set according to your cardinality churn |
-| `dedup_ttl` | 60 s | 10 – 300 | How long to remember seen request keys for dedup |
+| `dedup_ttl` | 60 | 10 – 300 | Seconds to remember seen request keys for dedup |
 
 ### Rule of thumb
 

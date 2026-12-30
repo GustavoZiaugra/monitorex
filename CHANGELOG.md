@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- `Monitorex.Storage.list_endpoints/0`, and an optional callback of the same name for
+  storage backends.
+
 ### Fixed
 
 - With `clients: [:tesla, :finch]`, a request of Tesla on Finch is counted once. It
@@ -28,6 +33,48 @@
   `/:token`. A token must have a digit.
 - `:max_endpoints_per_host` (default 200) works. It had no effect. Further paths of a
   host are counted as `/:other`.
+- p50, p95 and p99 no longer disappear a few seconds after a host or route has
+  received ten requests. They are computed from its newest 200 requests, and
+  requests with the same duration all count.
+- `Monitorex.Storage.get_event/1` and `GET /api/events/:timestamp` find the events
+  of the lists with the ETS backend. They never did, because ETS stored events under
+  another timestamp. If two events happen in the same microsecond, one of them moves
+  to the next free one.
+- The memory of the ETS backend no longer grows with each host and route that was
+  ever seen, nor with each request if `clients: [:tesla, :finch]` is set. The
+  `:dedup_ttl` option, in seconds, now has an effect.
+- Opening an event with a compressed or binary body no longer crashes the timeline,
+  which shows the size of the body instead. Bodies are cut between characters.
+- The SQLite backend returns the same data as ETS:
+  - The home page no longer returns 500.
+  - Events keep their source, full URL, error, and headers.
+  - Hosts and routes have percentiles.
+  - The endpoints of a host no longer include those of hosts with a similar name, and
+    are correct for IPv6 addresses.
+- The SQLite backend no longer stops your application. Without `exqlite`,
+  Monitorex uses ETS, as documented. A missing directory is created. If the
+  database cannot be opened, events are dropped and a warning is logged.
+  In a release, each of these stopped the whole node.
+- The SQLite backend records thousands of events per second instead of about a
+  hundred, and no longer rewrites the whole file every five seconds.
+- An event that SQLite cannot store because the database is locked is logged.
+  It was lost silently.
+- Alerts, the Prometheus metrics and the health check read the configured storage
+  backend. With SQLite, alerts never fired and the metrics were empty.
+- The health check answers while the Collector is busy, where it returned 500, and
+  `uptime_seconds` is no longer always 0.
+
+### Changed
+
+- SQLite databases are upgraded when they are opened, and keep their data. Monitorex
+  0.9.4 and older cannot read the events of an upgraded database. Copy the file
+  before the update if you may want to go back.
+- SQLite databases now contain the redacted headers and URLs of requests, as the
+  memory of the ETS backend does.
+- SQLite creates two more files next to the database, with the suffixes `-wal` and
+  `-shm`. The file no longer shrinks when events expire, but reuses the space.
+- Hosts and routes have a `:last_seen`, and all lists have a stable order.
+- The health check also returns `storage_backend` and `stored_events`.
 
 ### Upgrade notes
 

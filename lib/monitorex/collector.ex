@@ -8,6 +8,9 @@ defmodule Monitorex.Collector do
   Event data is written through the configured storage backend
   (`Monitorex.Storage.Backend`).  By default this is `Monitorex.Storage.ETS`,
   which writes to the ETS tables created here.
+
+  A backend that fails does not stop the Collector: the event is dropped and a
+  warning is logged.
   """
 
   use GenServer
@@ -17,6 +20,8 @@ defmodule Monitorex.Collector do
   alias Monitorex.Alerts
   alias Monitorex.Collector.Handlers
   alias Monitorex.Event
+  alias Monitorex.Storage
+  alias Monitorex.Storage.Failures
   alias Monitorex.UrlNormalizer
 
   # ── ETS table names ──
@@ -38,6 +43,7 @@ defmodule Monitorex.Collector do
 
   @default_cleanup_interval 5_000
   @default_health_check_interval 30_000
+  @default_dedup_ttl_seconds 60
   @default_sources [:tesla, :finch, :req, :phoenix]
 
   # ── Public API ──
@@ -57,16 +63,14 @@ defmodule Monitorex.Collector do
     GenServer.cast(pid, {:handle_event, event})
   end
 
-  # ── Helpers ──
-
-  defp backend do
-    Application.get_env(:monitorex, :storage_backend, Monitorex.Storage.ETS)
-  end
-
   # ── Callbacks ──
 
   @impl true
   def init(_opts) do
+    # For `Monitorex.Health`, which must not wait until the Collector is idle
+    Process.put(:monitorex_started_at, System.monotonic_time())
+    warn_on_unavailable_backend()
+
     tables = create_tables()
     sources = Application.get_env(:monitorex, :sources, @default_sources)
     warn_on_misconfigured_sources(sources)
@@ -82,14 +86,8 @@ defmodule Monitorex.Collector do
   def handle_cast({:handle_event, event}, state) do
     {event, state} = event |> Event.sanitize() |> truncate_bodies() |> limit_endpoints(state)
 
-    # Dedup check for Tesla-over-Finch
-    if event.dedup_key && state.dedup do
-      case :ets.insert_new(state.dedup, {event.dedup_key, System.monotonic_time()}) do
-        false -> :ignored
-        true -> backend().record_event(event)
-      end
-    else
-      backend().record_event(event)
+    if new_event?(event, state.dedup) do
+      with_storage(:record_event, fn backend -> backend.record_event(event) end)
     end
 
     {:noreply, state}
@@ -141,18 +139,60 @@ defmodule Monitorex.Collector do
     :ok
   end
 
+  # ── Storage ──
+
+  # The supervisor gives up after a few crashes, and then the application stops, and
+  # with it the node in a release.
+  defp with_storage(action, fun) do
+    fun.(Storage.backend())
+    :ok
+  rescue
+    exception -> Failures.warn(action, "#{action} failed: #{Exception.message(exception)}")
+  catch
+    kind, reason -> Failures.warn(action, "#{action} failed: #{inspect({kind, reason})}")
+  end
+
+  defp warn_on_unavailable_backend do
+    configured = Storage.configured_backend()
+
+    if Storage.backend() != configured do
+      Logger.warning(
+        "Monitorex: the storage backend #{inspect(configured)} is not available, so data is " <>
+          "kept in memory (ETS). Monitorex.Storage.SQLite needs {:exqlite, \"~> 0.29\"} in " <>
+          "the dependencies of your application."
+      )
+    end
+  end
+
+  # With Tesla on Finch, both report the same outbound request
+  defp new_event?(%Event{direction: :outbound, dedup_key: key}, dedup)
+       when not is_nil(key) and not is_nil(dedup),
+       do: :ets.insert_new(dedup, {key, System.monotonic_time()})
+
+  defp new_event?(_event, _dedup), do: true
+
+  defp prune_dedup(dedup) do
+    if dedup && :ets.whereis(dedup) != :undefined, do: prune_dedup_table(dedup)
+  end
+
+  defp prune_dedup_table(dedup) do
+    ttl = Application.get_env(:monitorex, :dedup_ttl, @default_dedup_ttl_seconds)
+    oldest = System.monotonic_time() - System.convert_time_unit(ttl, :second, :native)
+    :ets.select_delete(dedup, [{{:_, :"$1"}, [{:<, :"$1", oldest}], [true]}])
+  end
+
   # ── Table creation ──
 
   defp create_tables do
     :ets.new(@outbound_hosts, [:public, :named_table, :set, read_concurrency: true])
     :ets.new(@outbound_endpoints, [:public, :named_table, :set, read_concurrency: true])
     :ets.new(@outbound_recent, [:public, :named_table, :ordered_set, read_concurrency: true])
-    :ets.new(@outbound_duration_samples, [:public, :named_table, :bag, read_concurrency: true])
+    :ets.new(@outbound_duration_samples, samples_table_options())
 
     :ets.new(@inbound_routes, [:public, :named_table, :set, read_concurrency: true])
     :ets.new(@inbound_consumers, [:public, :named_table, :set, read_concurrency: true])
     :ets.new(@inbound_recent, [:public, :named_table, :ordered_set, read_concurrency: true])
-    :ets.new(@inbound_duration_samples, [:public, :named_table, :bag, read_concurrency: true])
+    :ets.new(@inbound_duration_samples, samples_table_options())
 
     # Slow request tables (separate from recent — longer retention)
     :ets.new(@outbound_slow, [:public, :named_table, :ordered_set, read_concurrency: true])
@@ -180,6 +220,10 @@ defmodule Monitorex.Collector do
       dedup: dedup_table
     }
   end
+
+  # Not a :bag, which would keep only one of several requests with the same duration
+  defp samples_table_options,
+    do: [:public, :named_table, :duplicate_bag, read_concurrency: true]
 
   # ── Telemetry attachment ──
 
@@ -271,19 +315,9 @@ defmodule Monitorex.Collector do
 
     %{
       event
-      | request_body: maybe_truncate(event.request_body, max),
-        response_body: maybe_truncate(event.response_body, max)
+      | request_body: Event.truncate_body(event.request_body, max),
+        response_body: Event.truncate_body(event.response_body, max)
     }
-  end
-
-  defp maybe_truncate(nil, _max), do: nil
-
-  defp maybe_truncate(body, max) when is_binary(body) do
-    if byte_size(body) > max do
-      binary_part(body, 0, max)
-    else
-      body
-    end
   end
 
   defp schedule_cleanup do
@@ -300,8 +334,9 @@ defmodule Monitorex.Collector do
 
   # ── Cleanup ──
 
-  defp perform_cleanup(_state) do
-    backend().prune()
+  defp perform_cleanup(state) do
+    with_storage(:prune, fn backend -> backend.prune() end)
+    prune_dedup(state.dedup)
 
     # Evaluate alert thresholds
     Alerts.evaluate()
