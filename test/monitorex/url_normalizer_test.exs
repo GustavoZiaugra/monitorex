@@ -26,6 +26,13 @@ defmodule Monitorex.UrlNormalizerTest do
                "https://api.example.com/assets/:token"
     end
 
+    test "keeps long words, which have no digit" do
+      for path <- ["/v1/customers/payments", "/password-reset", "/oauth/authorize"] do
+        url = "https://api.example.com" <> path
+        assert UrlNormalizer.normalize(url) == url
+      end
+    end
+
     test "handles mixed paths with multiple dynamic segments" do
       assert UrlNormalizer.normalize(
                "https://api.example.com/users/123/orders/550e8400-e29b-41d4-a716-446655440000"
@@ -73,8 +80,28 @@ defmodule Monitorex.UrlNormalizerTest do
       assert UrlNormalizer.normalize("https://api.example.com/items/456", tracked) ==
                "https://api.example.com/:other"
 
+      # Known endpoints keep their name
+      assert UrlNormalizer.normalize("https://api.example.com/orders/7", tracked) ==
+               "https://api.example.com/orders/:id"
+
       # Cleanup
       Application.delete_env(:monitorex, :max_endpoints_per_host)
+    end
+  end
+
+  describe "cap_path/3 and forget_paths/1" do
+    test "forgets paths after :endpoint_ttl" do
+      {"/a", known} = UrlNormalizer.cap_path(%{}, "api.example.com", "/a")
+      assert UrlNormalizer.forget_paths(known) == known
+
+      hours_ago = System.monotonic_time(:millisecond) - :timer.hours(2)
+      stale = %{"old.example.com" => %{"/a" => hours_ago}}
+      assert UrlNormalizer.forget_paths(Map.merge(known, stale)) == known
+    end
+
+    test "leaves events without a host alone" do
+      assert UrlNormalizer.cap_path(%{}, nil, "/a") == {"/a", %{}}
+      assert UrlNormalizer.cap_path(%{}, "api.example.com", nil) == {nil, %{}}
     end
   end
 
