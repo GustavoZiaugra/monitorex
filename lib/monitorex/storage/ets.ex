@@ -124,16 +124,12 @@ defmodule Monitorex.Storage.ETS do
   def list_recent_outbound(opts \\ []) do
     limit = Keyword.get(opts, :limit, @default_limit)
     offset = Keyword.get(opts, :offset, 0)
-    status_class = Keyword.get(opts, :status_class)
-    host = Keyword.get(opts, :host)
 
     with_table(@outbound_recent, fn ->
       @outbound_recent
       |> :ets.tab2list()
       |> Enum.reverse()
-      |> Enum.filter(fn {_ts, event} ->
-        passes_outbound_filter?(event, status_class, host)
-      end)
+      |> Enum.filter(fn {_ts, event} -> passes_outbound_filter?(event, opts) end)
       |> Enum.drop(offset)
       |> Enum.take(limit)
       |> Enum.map(fn {_ts, event} -> event end)
@@ -160,17 +156,12 @@ defmodule Monitorex.Storage.ETS do
   def list_recent_inbound(opts \\ []) do
     limit = Keyword.get(opts, :limit, @default_limit)
     offset = Keyword.get(opts, :offset, 0)
-    status_class = Keyword.get(opts, :status_class)
-    consumer = Keyword.get(opts, :consumer)
-    route = Keyword.get(opts, :route)
 
     with_table(@inbound_recent, fn ->
       @inbound_recent
       |> :ets.tab2list()
       |> Enum.reverse()
-      |> Enum.filter(fn {_ts, event} ->
-        passes_inbound_filter?(event, status_class, consumer, route)
-      end)
+      |> Enum.filter(fn {_ts, event} -> passes_inbound_filter?(event, opts) end)
       |> Enum.drop(offset)
       |> Enum.take(limit)
       |> Enum.map(fn {_ts, event} -> event end)
@@ -187,7 +178,7 @@ defmodule Monitorex.Storage.ETS do
         increment_consumer_agg(existing, event)
       end)
     end)
-    |> Enum.map(fn {consumer, agg} -> Summary.route_consumer(consumer, agg) end)
+    |> Enum.map(fn {consumer, agg} -> Summary.consumer(consumer, agg) end)
     |> Summary.sort()
   end
 
@@ -204,23 +195,12 @@ defmodule Monitorex.Storage.ETS do
 
   @impl true
   def count_recent_outbound(opts \\ []) do
-    status_class = Keyword.get(opts, :status_class)
-    host = Keyword.get(opts, :host)
-
-    count(@outbound_recent, [status_class, host], fn event ->
-      passes_outbound_filter?(event, status_class, host)
-    end)
+    count(@outbound_recent, opts, &passes_outbound_filter?(&1, opts))
   end
 
   @impl true
   def count_recent_inbound(opts \\ []) do
-    status_class = Keyword.get(opts, :status_class)
-    consumer = Keyword.get(opts, :consumer)
-    route = Keyword.get(opts, :route)
-
-    count(@inbound_recent, [status_class, consumer, route], fn event ->
-      passes_inbound_filter?(event, status_class, consumer, route)
-    end)
+    count(@inbound_recent, opts, &passes_inbound_filter?(&1, opts))
   end
 
   @impl true
@@ -326,6 +306,7 @@ defmodule Monitorex.Storage.ETS do
       requests: 1,
       errors: if(Event.error?(event), do: 1, else: 0),
       total_duration: event.duration_ms || 0.0,
+      client: event.source,
       last_seen: System.system_time(:microsecond)
     }
   end
@@ -336,6 +317,7 @@ defmodule Monitorex.Storage.ETS do
       | requests: agg.requests + 1,
         errors: agg.errors + if(Event.error?(event), do: 1, else: 0),
         total_duration: agg.total_duration + (event.duration_ms || 0.0),
+        client: event.source || agg.client,
         last_seen: System.system_time(:microsecond)
     }
   end
@@ -432,8 +414,8 @@ defmodule Monitorex.Storage.ETS do
     with_table(samples, fn -> samples |> :ets.lookup(key) |> Enum.map(&elem(&1, 1)) end)
   end
 
-  defp count(table, filters, passes?) do
-    if Enum.all?(filters, &is_nil/1) do
+  defp count(table, opts, passes?) do
+    if Enum.all?(opts, fn {_filter, value} -> is_nil(value) end) do
       # nil if the table does not exist
       with size when not is_integer(size) <- :ets.info(table, :size), do: 0
     else
@@ -448,15 +430,21 @@ defmodule Monitorex.Storage.ETS do
     end
   end
 
-  defp passes_outbound_filter?(event, status_class, host) do
-    (is_nil(status_class) || event.status_class == status_class) &&
-      (is_nil(host) || event.host == host)
+  defp passes_outbound_filter?(event, opts) do
+    (is_nil(opts[:host]) || event.host == opts[:host]) && passes_common_filter?(event, opts)
   end
 
-  defp passes_inbound_filter?(event, status_class, consumer, route) do
-    (is_nil(status_class) || event.status_class == status_class) &&
-      (is_nil(consumer) || event.consumer == consumer) &&
-      (is_nil(route) || route_matches?(event, route))
+  defp passes_inbound_filter?(event, opts) do
+    (is_nil(opts[:consumer]) || event.consumer == opts[:consumer]) &&
+      (is_nil(opts[:route]) || route_matches?(event, opts[:route])) &&
+      passes_common_filter?(event, opts)
+  end
+
+  defp passes_common_filter?(event, opts) do
+    (is_nil(opts[:status_class]) || event.status_class == opts[:status_class]) &&
+      (is_nil(opts[:status]) || event.status == opts[:status]) &&
+      (is_nil(opts[:method]) || event.method == Event.normalize_method(opts[:method])) &&
+      (is_nil(opts[:since]) || event.timestamp >= opts[:since])
   end
 
   defp route_matches?(event, route_key) do

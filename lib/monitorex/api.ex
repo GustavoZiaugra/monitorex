@@ -62,17 +62,20 @@ defmodule Monitorex.Api do
     * `route` — route key filter (for inbound events)
     * `direction` — "outbound" or "inbound"
     * `since` — ISO 8601 timestamp (filters events after this time, in epoch microseconds)
+
+  Values that cannot be used, such as `limit=abc` or `host[]=a`, count as absent. An
+  unknown `status_class` matches no event.
   """
   @spec parse_filters(map()) :: keyword()
   def parse_filters(params) do
-    limit = params |> Map.get("limit", "50") |> parse_int(50) |> min(500) |> max(1)
-    offset = params |> Map.get("offset", "0") |> parse_int(0) |> max(0)
+    limit = params |> Map.get("limit") |> parse_int(50) |> min(500) |> max(1)
+    offset = params |> Map.get("offset") |> parse_int(0) |> max(0)
 
     [limit: limit, offset: offset]
     |> maybe_add(params, "host", :host)
     |> maybe_add(params, "consumer", :consumer)
     |> maybe_add(params, "route", :route)
-    |> maybe_add(params, "status_class", :status_class, &parse_status_class/1)
+    |> maybe_add_status_class(params)
     |> maybe_add(params, "method", :method)
     |> maybe_add_status(params)
     |> maybe_add_since(params)
@@ -124,6 +127,22 @@ defmodule Monitorex.Api do
   def error_rate(rate) when is_number(rate), do: rate
   def error_rate(_), do: nil
 
+  # The largest integer that SQLite can take
+  @max_int 0x7FFFFFFFFFFFFFFF
+
+  @doc false
+  # Clients choose the value, so it can also be missing, a list, or a map
+  @spec parse_int(term(), default) :: integer() | default when default: term()
+  def parse_int(value, default) when is_binary(value) do
+    case Integer.parse(value) do
+      {number, _rest} -> number |> min(@max_int) |> max(-@max_int)
+      :error -> default
+    end
+  end
+
+  def parse_int(value, _default) when is_integer(value), do: value
+  def parse_int(_value, default), do: default
+
   # ── Private helpers ──
 
   # A fixed list, because converting query parameters to atoms would let clients
@@ -136,68 +155,33 @@ defmodule Monitorex.Api do
     "default" => :default
   }
 
-  defp parse_status_class(value), do: Map.get(@status_classes, value, :unknown)
-
-  defp parse_int(nil, default), do: default
-  defp parse_int("", default), do: default
-
-  defp parse_int(str, _default) when is_binary(str) do
-    case Integer.parse(str) do
-      {n, _} -> n
-      :error -> 0
+  defp maybe_add(opts, params, key, opt_key) do
+    case Map.get(params, key) do
+      value when is_binary(value) and value != "" -> Keyword.put(opts, opt_key, value)
+      _absent -> opts
     end
   end
 
-  defp parse_int(n, _default) when is_integer(n), do: n
-  defp parse_int(_, default), do: default
-
-  defp maybe_add(opts, params, key, opt_key, transform \\ nil) do
-    case Map.get(params, key) do
-      nil ->
-        opts
-
-      "" ->
-        opts
-
-      value ->
-        transformed = if transform, do: transform.(value), else: value
-        Keyword.put(opts, opt_key, transformed)
+  defp maybe_add_status_class(opts, params) do
+    case Map.get(params, "status_class") do
+      absent when absent in [nil, ""] -> opts
+      value -> Keyword.put(opts, :status_class, Map.get(@status_classes, value, :unknown))
     end
   end
 
   defp maybe_add_status(opts, params) do
-    case Map.get(params, "status") do
-      nil ->
-        opts
-
-      "" ->
-        opts
-
-      str ->
-        case Integer.parse(str) do
-          {code, _} -> Keyword.put(opts, :status, code)
-          :error -> opts
-        end
+    case params |> Map.get("status") |> parse_int(nil) do
+      nil -> opts
+      code -> Keyword.put(opts, :status, code)
     end
   end
 
   defp maybe_add_since(opts, params) do
-    case Map.get(params, "since") do
-      nil ->
-        opts
-
-      "" ->
-        opts
-
-      iso_str ->
-        case DateTime.from_iso8601(iso_str) do
-          {:ok, dt, _} ->
-            epoch_us = DateTime.to_unix(dt, :microsecond)
-            Keyword.put(opts, :since, epoch_us)
-
-          {:error, _} ->
-            opts
-        end
+    with since when is_binary(since) <- Map.get(params, "since"),
+         {:ok, datetime, _offset} <- DateTime.from_iso8601(since) do
+      Keyword.put(opts, :since, DateTime.to_unix(datetime, :microsecond))
+    else
+      _absent -> opts
     end
   end
 end

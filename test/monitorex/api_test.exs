@@ -119,7 +119,7 @@ defmodule Monitorex.ApiTest do
 
     test "falls back for invalid limit and offset" do
       opts = Api.parse_filters(%{"limit" => "abc", "offset" => "xyz"})
-      assert opts[:limit] == 1
+      assert opts[:limit] == 50
       assert opts[:offset] == 0
     end
   end

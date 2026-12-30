@@ -77,6 +77,9 @@ defmodule Monitorex.Storage do
     * `:offset` — events to skip (default: 0)
     * `:status_class` — filter by status class atom
     * `:host` — filter by exact host match
+    * `:status` — filter by HTTP status code
+    * `:method` — filter by HTTP method, in any case
+    * `:since` — only events with this timestamp (microseconds) or a later one
   """
   @spec list_recent_outbound(keyword()) :: [Event.t()]
   def list_recent_outbound(opts \\ []), do: backend().list_recent_outbound(opts)
@@ -105,6 +108,9 @@ defmodule Monitorex.Storage do
     * `:status_class` — filter by status class atom
     * `:consumer` — filter by exact consumer match
     * `:route` — filter by route key (`"Method:path"`)
+    * `:status` — filter by HTTP status code
+    * `:method` — filter by HTTP method, in any case
+    * `:since` — only events with this timestamp (microseconds) or a later one
   """
   @spec list_recent_inbound(keyword()) :: [Event.t()]
   def list_recent_inbound(opts \\ []), do: backend().list_recent_inbound(opts)
