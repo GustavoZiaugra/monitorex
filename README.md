@@ -80,7 +80,7 @@ Add `monitorex` to your `mix.exs`:
 ```elixir
 def deps do
   [
-    {:monitorex, "~> 0.9.3"}
+    {:monitorex, "~> 0.9.4"}
   ]
 end
 ```
