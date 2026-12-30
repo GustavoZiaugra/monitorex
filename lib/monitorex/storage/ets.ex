@@ -337,7 +337,7 @@ defmodule Monitorex.Storage.ETS do
   defp new_aggregate(event) do
     %{
       requests: 1,
-      errors: if(error_status?(event.status), do: 1, else: 0),
+      errors: if(Event.error?(event), do: 1, else: 0),
       total_duration: event.duration_ms || 0.0,
       last_seen: System.system_time(:microsecond)
     }
@@ -347,14 +347,11 @@ defmodule Monitorex.Storage.ETS do
     %{
       agg
       | requests: agg.requests + 1,
-        errors: agg.errors + if(error_status?(event.status), do: 1, else: 0),
+        errors: agg.errors + if(Event.error?(event), do: 1, else: 0),
         total_duration: agg.total_duration + (event.duration_ms || 0.0),
         last_seen: System.system_time(:microsecond)
     }
   end
-
-  defp error_status?(status) when is_integer(status) and status >= 400, do: true
-  defp error_status?(_), do: false
 
   defp truncate_bodies(event) do
     max = Application.get_env(:monitorex, :max_body_bytes, 10_000)
@@ -676,7 +673,7 @@ defmodule Monitorex.Storage.ETS do
   defp new_consumer_agg(event) do
     %{
       requests: 1,
-      errors: if(error_event?(event), do: 1, else: 0),
+      errors: if(Event.error?(event), do: 1, else: 0),
       total_duration: event.duration_ms || 0.0,
       last_seen: event.timestamp || 0
     }
@@ -686,7 +683,7 @@ defmodule Monitorex.Storage.ETS do
     %{
       agg
       | requests: agg.requests + 1,
-        errors: agg.errors + if(error_event?(event), do: 1, else: 0),
+        errors: agg.errors + if(Event.error?(event), do: 1, else: 0),
         total_duration: agg.total_duration + (event.duration_ms || 0.0),
         last_seen: max(agg.last_seen, event.timestamp || 0)
     }
@@ -705,9 +702,5 @@ defmodule Monitorex.Storage.ETS do
       avg_latency: avg_latency,
       last_seen: agg.last_seen
     }
-  end
-
-  defp error_event?(%Event{status_class: status_class}) do
-    status_class in [:client_error, :server_error]
   end
 end

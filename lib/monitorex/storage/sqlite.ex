@@ -166,7 +166,7 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
     end
 
     defp upsert_aggregate(db, key, event) do
-      error_inc = if error_status?(event.status), do: 1, else: 0
+      error_inc = if Event.error?(event), do: 1, else: 0
 
       :ok =
         sql_exec(
@@ -188,9 +188,6 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
           ]
         )
     end
-
-    defp error_status?(status) when is_integer(status) and status >= 400, do: true
-    defp error_status?(_), do: false
 
     @impl true
     def prune do
@@ -268,10 +265,8 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
     def list_recent_outbound(opts \\ []) do
       limit = Keyword.get(opts, :limit, @default_limit)
       offset = Keyword.get(opts, :offset, 0)
-      status_class = Keyword.get(opts, :status_class)
-      host = Keyword.get(opts, :host)
 
-      {where, params} = build_event_filter("direction = 'outbound'", status_class, host)
+      {where, params} = build_where("outbound", Keyword.take(opts, [:status_class, :host]))
 
       sql =
         "SELECT * FROM events WHERE #{where} ORDER BY timestamp DESC LIMIT ?#{length(params) + 1} OFFSET ?#{length(params) + 2};"
@@ -336,14 +331,14 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
     def list_recent_inbound(opts \\ []) do
       limit = Keyword.get(opts, :limit, @default_limit)
       offset = Keyword.get(opts, :offset, 0)
-      status_class = Keyword.get(opts, :status_class)
-      consumer = Keyword.get(opts, :consumer)
-      route = Keyword.get(opts, :route)
 
-      where = build_inbound_where(status_class, consumer, route)
-      sql = "SELECT * FROM events WHERE #{where} ORDER BY timestamp DESC LIMIT ?1 OFFSET ?2;"
+      {where, params} =
+        build_where("inbound", Keyword.take(opts, [:status_class, :consumer, :route]))
 
-      {:ok, rows} = sql_query(conn(), sql, [limit, offset])
+      sql =
+        "SELECT * FROM events WHERE #{where} ORDER BY timestamp DESC LIMIT ?#{length(params) + 1} OFFSET ?#{length(params) + 2};"
+
+      {:ok, rows} = sql_query(conn(), sql, params ++ [limit, offset])
       Enum.map(rows, &row_to_event/1)
     end
 
@@ -356,7 +351,8 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
           conn(),
           "SELECT consumer,
                   COUNT(*) as requests,
-                  SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) as errors,
+                  SUM(CASE WHEN status >= 400 OR status_class IN ('client_error', 'server_error')
+                      THEN 1 ELSE 0 END) as errors,
                   SUM(duration_ms) as total_duration,
                   MAX(timestamp) as last_seen
            FROM events
@@ -394,10 +390,7 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
 
     @impl true
     def count_recent_outbound(opts \\ []) do
-      status_class = Keyword.get(opts, :status_class)
-      host = Keyword.get(opts, :host)
-
-      {where, params} = build_event_filter("direction = 'outbound'", status_class, host)
+      {where, params} = build_where("outbound", Keyword.take(opts, [:status_class, :host]))
 
       {:ok, rows} = sql_query(conn(), "SELECT COUNT(*) FROM events WHERE #{where};", params)
 
@@ -409,12 +402,10 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
 
     @impl true
     def count_recent_inbound(opts \\ []) do
-      status_class = Keyword.get(opts, :status_class)
-      consumer = Keyword.get(opts, :consumer)
-      route = Keyword.get(opts, :route)
+      {where, params} =
+        build_where("inbound", Keyword.take(opts, [:status_class, :consumer, :route]))
 
-      where = build_inbound_where(status_class, consumer, route)
-      {:ok, rows} = sql_query(conn(), "SELECT COUNT(*) FROM events WHERE #{where};", [])
+      {:ok, rows} = sql_query(conn(), "SELECT COUNT(*) FROM events WHERE #{where};", params)
 
       case rows do
         [[count]] -> count || 0
@@ -452,31 +443,33 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
 
     # ── Private helpers ──
 
-    defp build_event_filter(base, nil, nil), do: {base, []}
+    # Every value is a bound parameter: these filters come from the query string
+    # of the REST API, which has no authentication.
+    defp build_where(direction, opts) do
+      {clauses, params} =
+        [
+          {"direction", direction},
+          {"status_class", opts[:status_class] && to_string(opts[:status_class])},
+          {"host", opts[:host]},
+          {"consumer", opts[:consumer]}
+          | route_conditions(opts[:route])
+        ]
+        |> Enum.reject(fn {_column, value} -> is_nil(value) end)
+        |> Enum.with_index(1)
+        |> Enum.map(fn {{column, value}, index} -> {"#{column} = ?#{index}", value} end)
+        |> Enum.unzip()
 
-    defp build_event_filter(base, status_class, nil),
-      do: {base <> " AND status_class = '#{status_class}'", []}
-
-    defp build_event_filter(base, nil, host), do: {base <> " AND host = ?1", [host]}
-
-    defp build_event_filter(base, status_class, host) do
-      {base <> " AND status_class = '#{status_class}' AND host = ?1", [host]}
+      {Enum.join(clauses, " AND "), params}
     end
 
-    defp build_inbound_where(status_class, consumer, route) do
-      [
-        "direction = 'inbound'",
-        if(status_class, do: "status_class = '#{status_class}'"),
-        if(consumer, do: "consumer = '#{consumer}'"),
-        if(route, do: route_where_clause(route))
-      ]
-      |> Enum.reject(&is_nil/1)
-      |> Enum.join(" AND ")
-    end
+    defp route_conditions(nil), do: []
 
-    defp route_where_clause(route) do
-      [method, path] = String.split(route, ":", parts: 2)
-      "method = '#{method}' AND path = '#{path}'"
+    defp route_conditions(route) do
+      case String.split(route, ":", parts: 2) do
+        [method, path] -> [{"method", method}, {"path", path}]
+        # Not a "METHOD:/path" key, so no route can match
+        [other] -> [{"method", other}, {"path", ""}]
+      end
     end
 
     defp sql_exec(db, sql, params) do

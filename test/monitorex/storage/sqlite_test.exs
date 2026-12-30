@@ -38,6 +38,81 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
       :ok
     end
 
+    describe "filters are bound parameters" do
+      @injection "x' OR '1'='1"
+
+      setup do
+        :ok =
+          SQLite.record_event(%Event{
+            timestamp: System.system_time(:microsecond),
+            direction: :inbound,
+            method: "GET",
+            path: "/it's",
+            status: 200,
+            status_class: :success,
+            duration_ms: 1.0,
+            consumer: "o'brien"
+          })
+      end
+
+      test "injected conditions match nothing" do
+        for filter <- [
+              consumer: @injection,
+              route: "GET:" <> @injection,
+              route: @injection <> ":/x"
+            ] do
+          assert {filter, []} == {filter, SQLite.list_recent_inbound([filter])}
+          assert {filter, 0} == {filter, SQLite.count_recent_inbound([filter])}
+        end
+
+        # credo:disable-for-next-line Credo.Check.Warning.UnsafeToAtom
+        status_class = String.to_atom(@injection)
+
+        for opts <- [
+              [status_class: status_class],
+              [status_class: status_class, host: "api.example.com"]
+            ] do
+          assert SQLite.list_recent_outbound(opts) == []
+          assert SQLite.count_recent_outbound(opts) == 0
+        end
+      end
+
+      test "values that contain quotes match literally" do
+        assert [%{consumer: "o'brien"}] = SQLite.list_recent_inbound(consumer: "o'brien")
+
+        assert [%{path: "/it's"}] =
+                 SQLite.list_recent_inbound(route: "GET:/it's", status_class: :success)
+
+        assert SQLite.count_recent_inbound(consumer: "o'brien", route: "GET:/it's") == 1
+      end
+
+      test "a route without a method matches nothing" do
+        assert SQLite.list_recent_inbound(route: "no-separator") == []
+      end
+    end
+
+    test "counts requests that failed without a response as errors" do
+      for {direction, extra} <- [outbound: [host: "down.example.com"], inbound: [consumer: "svc"]] do
+        :ok =
+          %Event{
+            timestamp: System.system_time(:microsecond),
+            direction: direction,
+            method: "GET",
+            path: "/down",
+            status: nil,
+            status_class: :server_error,
+            duration_ms: 1.0,
+            error: "econnrefused"
+          }
+          |> struct(extra)
+          |> SQLite.record_event()
+      end
+
+      assert %{errors: 1} = Enum.find(SQLite.list_hosts(), &(&1.host == "down.example.com"))
+      assert %{errors: 1} = Enum.find(SQLite.list_routes(), &(&1.path == "/down"))
+      assert [%{consumer: "svc", errors: 1}] = SQLite.list_consumers_for_route("GET:/down")
+    end
+
     test "record_event/1 persists and get_event/1 retrieves" do
       ts = System.system_time(:microsecond)
 

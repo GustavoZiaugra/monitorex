@@ -68,6 +68,14 @@ defmodule Monitorex.ApiTest do
       assert opts[:method] == "GET"
     end
 
+    test "does not create atoms from unknown status classes" do
+      value = "not_a_class_#{System.unique_integer([:positive])}"
+
+      assert Api.parse_filters(%{"status_class" => value})[:status_class] == :unknown
+      assert_raise ArgumentError, fn -> String.to_existing_atom(value) end
+      assert Api.parse_filters(%{"status_class" => %{"a" => "b"}})[:status_class] == :unknown
+    end
+
     test "parses status_class atom" do
       opts = Api.parse_filters(%{"status_class" => "server_error"})
       assert opts[:status_class] == :server_error
