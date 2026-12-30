@@ -9,12 +9,14 @@ defmodule Monitorex.MountOptions do
   options into the LiveView session, and an `on_mount` hook copies them into
   the socket assigns so the root layout can read them.
 
-  `session/2` is invoked by `Monitorex.Router.http_dashboard/1` through the
+  `session/3` is invoked by `Monitorex.Router.http_dashboard/1` through the
   `live_session` `:session` option. `on_mount/4` is registered as part of the
   default `:on_mount` hooks.
   """
 
   import Phoenix.Component
+
+  alias Monitorex.Authentication
 
   @doc """
   Returns the LiveView session map for the current request.
@@ -22,14 +24,15 @@ defmodule Monitorex.MountOptions do
   The session is populated with the dashboard mount prefix derived from
   `conn.script_name` (endpoint path mounts) plus the router scope segments in
   `conn.path_info` (minus the route-param segments), the configured assets
-  path and the LiveSocket path.
+  path and the LiveSocket path. It also holds the user of the request, encrypted,
+  for `Monitorex.Authentication`.
   """
   def session(conn, assets_path, socket_path) do
-    %{
+    Map.merge(Authentication.session(conn), %{
       "mount_prefix" => mount_prefix_from_conn(conn),
       "assets_path" => assets_path,
       "socket_path" => socket_path
-    }
+    })
   end
 
   @doc false

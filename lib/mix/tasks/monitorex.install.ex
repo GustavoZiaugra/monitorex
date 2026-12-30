@@ -21,9 +21,10 @@ if Code.ensure_loaded?(Igniter) do
         dependency is added)
 
     The mount uses a dedicated `:monitoring` pipeline — deliberately **not** your
-    `:browser` pipeline. `:browser` includes `protect_from_forgery`, which rejects the
-    cross-origin `app.js` asset request with a 403; the `:monitoring` pipeline omits it
-    (see the installation guide).
+    `:browser` pipeline, which may set a Content-Security-Policy that blocks the
+    dashboard's script. The dashboard adds CSRF protection to its own pages, so the
+    `:monitoring` pipeline does not need `protect_from_forgery` (see the installation
+    guide).
 
     ## Options
 

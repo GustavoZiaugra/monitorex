@@ -323,6 +323,10 @@ routes = [
   # ── Standalone routes ──
   {"GET", "/monitorex/health", false},
 
+  # ── Assets ──
+  {"GET", "/dashboard-assets/app.css", false},
+  {"GET", "/dashboard-assets/app.js", false},
+
   # ── Export routes ──
   {"GET", "/export/outbound_overview/csv", false},
   {"GET", "/export/outbound_overview/json", false},

@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+### Security
+
+- The CSV and JSON exports now obey the configured `Monitorex.Resolver`. Users
+  whom the resolver forbids access to the dashboard could still download the
+  exports. They are now redirected, as on the dashboard. If you protect the
+  dashboard with an `:on_mount` hook instead of a resolver or a plug, also
+  configure a resolver, because hooks do not run for exports.
+- `:read_only` users can no longer acknowledge or snooze alerts. The buttons are
+  hidden and the server ignores the events.
+- Request methods, paths, headers, and consumer names that are not valid UTF-8,
+  and request methods that the application does not know, no longer break the
+  dashboard, the REST API, or the exports. Any client that could reach the
+  application could trigger this. Invalid bytes are shown as `�`. This works
+  with both storage backends, also for rows that are already in a SQLite
+  database.
+- User names and passwords in outbound URLs are no longer stored, neither in the
+  URL of an event nor in its error message.
+- Names in `:sensitive_query_params` now match in any case, so `API_KEY` is
+  redacted like `api_key`. Sensitive parameters are also redacted in error
+  messages.
+- The `mount_prefix` of dashboard links can no longer be set by a URL parameter.
+
+### Fixed
+
+- The dashboard connects its LiveView with the pipeline of the README and the
+  installer, where the page reloaded forever, and with the `:browser` pipeline of
+  a Phoenix application, where `app.js` returned 403. The dashboard now adds CSRF
+  protection to its own routes. You do not have to change your router.
+- `resolve_user/1` of a resolver receives the `Plug.Conn` of the request. It
+  received an empty one, so the resolver of the README crashed every page.
+- The bundled JavaScript client is built from LiveView 1.2.18, the version in the
+  lockfile.
+
+### Changed
+
+- With the SQLite backend, the `method` of an event is a string such as `"GET"`,
+  as with ETS. It was an atom.
+- The value that `resolve_user/1` returns is part of the dashboard page, in
+  encrypted form. Return a small map.
+- `resolve_refresh/1` is documented as never called, which was always the case.
+
 ## 0.9.3 (2026-12-29)
 
 Maintenance release. The library code is the same as in 0.9.2.

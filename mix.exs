@@ -107,10 +107,11 @@ defmodule Monitorex.MixProject do
       {:jason, "~> 1.4"},
       {:esbuild, "~> 0.10.0", runtime: false},
       {:tailwind, "~> 0.5", runtime: Mix.env() == :dev},
-      # Dev-only HTTP server for scripts/smoke_test.exs (Phoenix 1.8 adapter).
+      # HTTP server for scripts/smoke_test.exs and the tests that need a real socket
+      # (Phoenix 1.8 adapter). Not a dependency of the published package.
       # Replaces plug_cowboy, whose cowlib dependency has no fixed release for
       # CVE-2026-43966 yet.
-      {:bandit, "~> 1.0", only: :dev},
+      {:bandit, "~> 1.0", only: [:dev, :test]},
       # Security floors for transitive dependencies. Optional so they don't
       # force an HTTP client / crypto stack on consumers; the version floor
       # still applies when another dependency (Phoenix, Finch, Req) pulls them.

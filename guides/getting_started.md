@@ -6,11 +6,11 @@ up real apps — where the dashboard can be mounted, the pipeline it needs, the
 unauthenticated REST API, body capture, and data lifetime.
 
 > **Read this before integrating.** Nearly all Monitorex integration friction
-> comes from five undocumented requirements:
+> comes from five requirements:
 
 1. The REST API mounts with **no authentication** and defaults to `/api`,
    colliding with most apps' API scope.
-2. The asset route returns **403** behind `protect_from_forgery`.
+2. The pipeline must fetch the session and must not add your CSP.
 3. Tesla-on-Finch **double-counts** every outbound request without `:clients`.
 4. Request/response bodies are **dropped** unless you opt in.
 5. All data is **in-memory** by default and silently evicted.
@@ -87,14 +87,13 @@ defmodule MyAppWeb.Router do
   use MyAppWeb, :router
   import Monitorex.Router
 
-  # Dashboard pipeline — deliberately NOT your :browser pipeline.
+  # Dashboard pipeline. It needs the session. It must not run your CSP plug:
+  # Monitorex's scripts carry no nonce, so a strict-dynamic
+  # Content-Security-Policy blocks them. There is no csp_nonce_assign_key
+  # option yet.
   #
-  # 1. NO protect_from_forgery: Plug.CSRFProtection rejects non-XHR GET
-  #    requests that serve JavaScript (a 403 on app.js; CSS is unaffected,
-  #    which makes this confusing to diagnose).
-  # 2. NO CSP plug: Monitorex's scripts carry no nonce, so a strict-dynamic
-  #    Content-Security-Policy blocks them. There is no
-  #    csp_nonce_assign_key option yet.
+  # The dashboard adds CSRF protection to its own pages, so
+  # protect_from_forgery is not needed here. It does no harm either.
   pipeline :monitoring do
     plug :accepts, ["html"]
     plug :fetch_session
@@ -126,9 +125,14 @@ testing locally) to see your dashboard.
 The dashboard is mountable under any path prefix — asset and navigation links
 are derived from the mount point. The LiveView client connects to your app's
 socket endpoint at `/live` by default; pass `:socket_path` to `http_dashboard`
-if yours is mounted elsewhere. Your `:browser` pipeline must run
-`:protect_from_forgery` so the client can obtain a CSRF token for the socket
-connection.
+if yours is mounted elsewhere. The socket must receive the session, as in a
+generated Phoenix application:
+
+```elixir
+# lib/my_app_web/endpoint.ex
+socket "/live", Phoenix.LiveView.Socket,
+  websocket: [connect_info: [session: @session_options]]
+```
 
 ## Where it can be mounted
 
@@ -182,21 +186,22 @@ dashboard scope is authenticated.
 
 Two things must be true of the pipeline the dashboard scope runs through:
 
-- **No `protect_from_forgery`.** Phoenix's `:browser` pipeline includes it.
-  `Plug.CSRFProtection` rejects any non-XHR GET request that serves a
-  JavaScript content type — exactly what the `<script src="/dashboard-assets/app.js">`
-  tag is. The result is a 403
-  (`Plug.CSRFProtection.InvalidCrossOriginRequestError`) on `app.js` while
-  `app.css` loads fine, which looks like a broken asset path.
+- **It fetches the session** (`plug :fetch_session`). The page carries a CSRF
+  token that belongs to the session, and the LiveView socket refuses connections
+  without it. The dashboard runs `Plug.CSRFProtection` for its own pages, so
+  `protect_from_forgery` in your pipeline is optional.
 - **No CSP plug** (if your app enforces a `strict-dynamic` Content-Security-Policy).
   Monitorex serves its script without a nonce and `http_dashboard` has no
   `csp_nonce_assign_key` option yet — Oban.Web's `oban_dashboard/2` has one and
   is the pattern to follow. Until then, keep the dashboard on a pipeline that
   does not apply your CSP headers.
 
-The `:monitoring` pipeline in the example above satisfies both. If you instead
-reuse `:browser`, create a dedicated pipeline that mirrors it minus
-`protect_from_forgery` and the CSP plug.
+The `:monitoring` pipeline in the example above satisfies both. Phoenix's
+`:browser` pipeline does too, unless you added a CSP plug to it.
+
+To restrict access, configure a `Monitorex.Resolver` or put the authentication
+plug of your app in the pipeline. The plug also covers the REST API and the
+health check; the resolver covers the pages and the CSV/JSON exports only.
 
 ## 6. Deduplication (Tesla on Finch)
 
@@ -267,7 +272,7 @@ memory. With `api_path: false` the REST API endpoints are disabled by design.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `app.js` returns 403, `app.css` loads | `protect_from_forgery` in the dashboard pipeline rejects the JS GET | Use a pipeline without `protect_from_forgery` (see §5) |
+| The page reloads again and again, or never updates | The LiveView socket does not receive the session | Pass `connect_info: [session: @session_options]` to `socket "/live"` in your endpoint and `plug :fetch_session` in the pipeline (see §5) |
 | Script blocked / CSP violation | `strict-dynamic` CSP; Monitorex scripts have no nonce | Serve the dashboard through a pipeline without your CSP plug (see §5) |
 | Outbound counts are 2× | Tesla on Finch adapter without dedup | `config :monitorex, :clients, [:tesla, :finch]` (see §6) |
 | Empty bodies in the detail pane | Body capture off by default | `store_request_body: true`, `store_response_body: true` (see §7) |

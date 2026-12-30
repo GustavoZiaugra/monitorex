@@ -146,6 +146,19 @@ defmodule Monitorex.DashboardLiveTest do
       assert updated.assigns.page == Live.InboundOverviewPage
     end
 
+    test "URL params cannot replace the access level or the mount prefix" do
+      params = %{"page" => "alerts", "read_only" => "false", "mount_prefix" => "javascript:x//"}
+
+      for {assigns, expected} <- [
+            {%{read_only: true, mount_prefix: "/ops"}, %{read_only: true, mount_prefix: "/ops"}},
+            {%{mount_prefix: "/ops"}, %{mount_prefix: "/ops"}}
+          ] do
+        socket = %Phoenix.LiveView.Socket{assigns: Map.put(assigns, :__changed__, %{})}
+        {:noreply, updated} = DashboardLive.handle_params(params, "/", socket)
+        assert updated.assigns.page_assigns == expected
+      end
+    end
+
     test "routes to correct component for each page type" do
       initial_socket = %Phoenix.LiveView.Socket{}
       {:ok, socket} = DashboardLive.mount(%{}, %{}, initial_socket)
