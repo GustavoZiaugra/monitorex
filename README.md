@@ -272,9 +272,11 @@ Monitorex can capture HTTP headers and bodies for detailed inspection.
 
 **URL redaction**
 
-User names and passwords in URLs (`https://user:password@host`) are never stored. The values of
-query parameters with sensitive names are replaced, whether the name is in upper or lower case. Your
-own list replaces the default one:
+User names and passwords in URLs (`https://user:password@host`) are removed before storage. The
+values of query parameters with sensitive names are replaced, whether the name is in upper or lower
+case. This applies to outbound URLs, to URLs in headers such as `location` and `referer`, and to URLs
+quoted in error messages. A password with a raw `/`, `?` or `#` must be percent-encoded, or the rest
+of it looks like a path. Your own list replaces the default one:
 
 ```elixir
 # The default
