@@ -379,7 +379,7 @@ Monitorex.memory_usage()
 #     total_words: 46089, total_kb: 18.53}
 ```
 
-The **health endpoint** (`GET /monitorex/health`) also exposes current ETS table sizes and total memory under `ets_table_sizes` and `total_ets_memory_words`.
+The **health endpoint** (`GET /monitorex/health`) also exposes current ETS table sizes and total memory under `ets_table_sizes` and `total_ets_memory_words`, and the number of events in the configured storage backend under `stored_events`.
 
 ### Storage Backend
 
@@ -394,7 +394,20 @@ config :monitorex, :storage_backend, Monitorex.Storage.SQLite
 config :monitorex, :sqlite_path, "/var/lib/monitorex/data.db"
 ```
 
-SQLite is compiled **conditionally** — if `exqlite` is not present, Monitorex falls back to ETS automatically. Add `{:exqlite, "~> 0.29"}` to your `mix.exs` to use it.
+SQLite is compiled **conditionally** — if `exqlite` is not present, Monitorex logs a warning and falls back to ETS automatically. Add `{:exqlite, "~> 0.29"}` to your `mix.exs` to use it.
+
+Both backends return the same data for the same events. They differ in how much they keep: SQLite ignores the limits under [Memory Management](#memory-management) and keeps events for a time instead:
+
+```elixir
+# How long to keep events, and hosts or routes without requests (default: 7 days)
+config :monitorex, :sqlite_max_age_seconds, 7 * 24 * 60 * 60
+```
+
+- The path must be on a local disk. A missing directory is created. SQLite adds two files next to the database (`-wal` and `-shm`).
+- Request and response headers are stored too, redacted as described under [Request/Response Detail Capture](#requestresponse-detail-capture), and bodies if you enable their storage.
+- If the database cannot be opened, or stays locked by another program, Monitorex drops events and logs a warning. Your application continues.
+- The file does not shrink when events expire, but the space is used again. Run `VACUUM` with the `sqlite3` command to shrink it.
+- A database of an older version is upgraded on first use and keeps its data. Older versions cannot read the events of an upgraded database, so keep a copy if you may want to go back.
 
 ### Alerts & Notifications
 

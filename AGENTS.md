@@ -16,7 +16,7 @@ mix format --check-formatted                # formatter check
 **ETS safety:** Any test that creates or touches ETS tables (`:ets.new`, `:ets.insert`, etc.) **must use `async: false`**. ETS named tables are global — async tests will race against each other. Only pure-function tests (no ETS) may use `async: true`.
 
 **Test support:** `test/support/live_component_fixtures.ex` is compiled in `:test` env (see `elixirc_paths` in `mix.exs`). It provides:
-- `LiveComponentFixtures.reset_ets_tables/0` — destroy and recreate all 11 standard ETS tables with correct types (`:bag` for `*_duration_samples`, `:ordered_set` for `*_recent` and `*_slow`, `:set` for everything else)
+- `LiveComponentFixtures.reset_ets_tables/0` — destroy and recreate all 11 standard ETS tables with correct types (`:duplicate_bag` for `*_duration_samples`, `:ordered_set` for `*_recent` and `*_slow`, `:set` for everything else)
 - `LiveComponentFixtures.reset_ets_tables/1` — same, for a custom table list
 - `insert_outbound_event/1` / `insert_inbound_event/1` — seed event helpers
 
@@ -27,6 +27,8 @@ Use these instead of inlining ETS setup.
 **Config cleanup:** `Application.put_env` must be paired with `on_exit(fn -> Application.delete_env(...) end)` immediately after — not at the bottom of the test body. If an assertion fails mid-test, the env will still be cleaned up.
 
 **GenServer guards:** `Alerts` and `AlertHistory` are GenServers. If your test calls `Alerts.list_rules()`, `Alerts.add_rule()`, etc. in setup, guard with `Process.whereis(Alerts)` — other test files may not have started the GenServer.
+
+**Storage backends:** both must return the same data. Test what they have in common in `test/monitorex/storage/backends_test.exs`, which runs with each. `Monitorex.StorageBackends.use_backend/1` selects one for a test.
 
 **SQLite tests:** `test/monitorex/storage/sqlite_test.exs` starts with `if Code.ensure_loaded?(Exqlite)` — they skip automatically when `exqlite` is not available.
 
@@ -39,6 +41,7 @@ lib/monitorex/
 ├── collector.ex          # ETS aggregation process, telemetry handler, cleanup cycle
 ├── event_handler.ex      # telemetry → Event struct conversion, body truncation, slow tagging
 ├── storage/              # Storage.Backend behaviour + ETS (default) + SQLite (optional)
+│                         #   summary.ex: what both backends must do in the same way
 ├── alerts.ex             # threshold evaluation + debounce + notifier dispatch
 ├── alert_history.ex      # GenServer-backed ETS history store
 ├── notifiers/            # Slack, Discord, Email notifier modules

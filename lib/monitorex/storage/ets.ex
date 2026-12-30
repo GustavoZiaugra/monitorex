@@ -9,6 +9,7 @@ defmodule Monitorex.Storage.ETS do
   @behaviour Monitorex.Storage.Backend
 
   alias Monitorex.Event
+  alias Monitorex.Storage.Summary
 
   # ── Table names ──
 
@@ -25,17 +26,28 @@ defmodule Monitorex.Storage.ETS do
   @outbound_slow :monitorex_slow_outbound
   @inbound_slow :monitorex_slow_inbound
 
+  @event_tables [@outbound_recent, @inbound_recent, @outbound_slow, @inbound_slow]
+
+  # The durations that belong to the rows of an aggregate table
+  @samples %{
+    @outbound_hosts => @outbound_duration_samples,
+    @inbound_routes => @inbound_duration_samples
+  }
+
+  @next_timestamp :monitorex_ets_next_timestamp
+
   @default_limit 50
 
   # ── Write callbacks ──
 
   @impl true
   def record_event(%Event{} = event) do
-    event = truncate_bodies(event)
+    prepared = Summary.prepare(event)
+    stored = %{prepared | timestamp: free_timestamp(prepared.timestamp)}
 
-    case event.direction do
-      :outbound -> write_outbound(event)
-      :inbound -> write_inbound(event)
+    case stored.direction do
+      :outbound -> write_outbound(stored)
+      :inbound -> write_inbound(stored)
     end
 
     :ok
@@ -65,8 +77,8 @@ defmodule Monitorex.Storage.ETS do
     trim_aggregate(@inbound_routes, max_endpoints)
     trim_aggregate(@inbound_consumers, max_endpoints)
 
-    compute_percentiles(:outbound)
-    compute_percentiles(:inbound)
+    trim_samples(@outbound_hosts)
+    trim_samples(@inbound_routes)
 
     :ok
   end
@@ -75,31 +87,37 @@ defmodule Monitorex.Storage.ETS do
 
   @impl true
   def list_hosts do
-    with_table(@outbound_hosts, fn ->
-      Enum.sort_by(
-        :ets.foldl(
-          fn {host, agg}, acc -> [build_host_entry(host, agg) | acc] end,
-          [],
-          @outbound_hosts
-        ),
-        & &1.requests,
-        :desc
-      )
+    @outbound_hosts
+    |> rows()
+    |> Enum.map(fn {host, agg} -> Summary.host(host, agg, samples(@outbound_hosts, host)) end)
+    |> Summary.sort()
+  end
+
+  @impl true
+  def list_endpoints do
+    @outbound_endpoints
+    |> rows()
+    |> Enum.map(fn {{host, path}, agg} ->
+      path |> Summary.endpoint(agg) |> Map.put(:host, host)
     end)
+    |> Summary.sort()
   end
 
   @impl true
   def list_endpoints_for_host(host) do
-    with_table(@outbound_endpoints, fn ->
-      :ets.foldl(
-        fn
-          {{^host, path}, agg}, acc -> [build_endpoint_entry(path, agg) | acc]
-          _, acc -> acc
-        end,
-        [],
-        @outbound_endpoints
-      )
-    end)
+    entries =
+      with_table(@outbound_endpoints, fn ->
+        :ets.foldl(
+          fn
+            {{^host, path}, agg}, acc -> [Summary.endpoint(path, agg) | acc]
+            _, acc -> acc
+          end,
+          [],
+          @outbound_endpoints
+        )
+      end)
+
+    Summary.sort(entries)
   end
 
   @impl true
@@ -124,43 +142,18 @@ defmodule Monitorex.Storage.ETS do
 
   @impl true
   def list_routes do
-    with_table(@inbound_routes, fn ->
-      Enum.sort_by(
-        :ets.foldl(
-          fn {route_key, agg}, acc -> [build_route_entry(route_key, agg) | acc] end,
-          [],
-          @inbound_routes
-        ),
-        & &1.requests,
-        :desc
-      )
-    end)
+    @inbound_routes
+    |> rows()
+    |> Enum.map(fn {key, agg} -> Summary.route(key, agg, samples(@inbound_routes, key)) end)
+    |> Summary.sort()
   end
 
   @impl true
   def list_consumers do
-    with_table(@inbound_consumers, fn ->
-      Enum.sort_by(
-        :ets.foldl(
-          fn {consumer, agg}, acc ->
-            [
-              %{
-                consumer: consumer,
-                requests: agg.requests || 0,
-                errors: agg.errors || 0,
-                total_duration: agg.total_duration || 0.0,
-                last_seen: agg.last_seen
-              }
-              | acc
-            ]
-          end,
-          [],
-          @inbound_consumers
-        ),
-        & &1.requests,
-        :desc
-      )
-    end)
+    @inbound_consumers
+    |> rows()
+    |> Enum.map(fn {consumer, agg} -> Summary.consumer(consumer, agg) end)
+    |> Summary.sort()
   end
 
   @impl true
@@ -186,44 +179,27 @@ defmodule Monitorex.Storage.ETS do
 
   @impl true
   def list_consumers_for_route(route_key) do
-    with_table(@inbound_recent, fn ->
-      route = parse_route_key(route_key)
-
-      @inbound_recent
-      |> :ets.tab2list()
-      |> Enum.reduce(%{}, fn
-        {_ts, %Event{method: method, path: path, consumer: consumer} = event}, acc
-        when not is_nil(consumer) and method == route.method and path == route.path ->
-          Map.update(acc, consumer, new_consumer_agg(event), fn existing ->
-            increment_consumer_agg(existing, event)
-          end)
-
-        _, acc ->
-          acc
+    @inbound_recent
+    |> rows()
+    |> Enum.filter(fn {_ts, event} -> event.consumer && route_matches?(event, route_key) end)
+    |> Enum.reduce(%{}, fn {_ts, event}, acc ->
+      Map.update(acc, event.consumer, new_consumer_agg(event), fn existing ->
+        increment_consumer_agg(existing, event)
       end)
-      |> Enum.map(fn {consumer, agg} -> finalize_consumer_agg(consumer, agg) end)
-      |> Enum.sort_by(& &1.requests, :desc)
     end)
+    |> Enum.map(fn {consumer, agg} -> Summary.route_consumer(consumer, agg) end)
+    |> Summary.sort()
   end
 
+  # A slow event stays in the slow table after the recent one has dropped it
   @impl true
   def get_event(timestamp) when is_integer(timestamp) do
-    outbound_exists = :ets.info(@outbound_recent) != :undefined
-    inbound_exists = :ets.info(@inbound_recent) != :undefined
-
-    cond do
-      outbound_exists ->
-        case :ets.lookup(@outbound_recent, timestamp) do
-          [{^timestamp, event}] -> event
-          [] -> if inbound_exists, do: lookup_inbound(timestamp), else: nil
-        end
-
-      inbound_exists ->
-        lookup_inbound(timestamp)
-
-      true ->
-        nil
-    end
+    Enum.find_value(@event_tables, fn table ->
+      case with_table(table, fn -> :ets.lookup(table, timestamp) end) do
+        [{^timestamp, event}] -> event
+        [] -> nil
+      end
+    end)
   end
 
   @impl true
@@ -231,12 +207,8 @@ defmodule Monitorex.Storage.ETS do
     status_class = Keyword.get(opts, :status_class)
     host = Keyword.get(opts, :host)
 
-    with_table(@outbound_recent, fn ->
-      @outbound_recent
-      |> :ets.tab2list()
-      |> Enum.reverse()
-      |> Enum.filter(fn {_ts, event} -> passes_outbound_filter?(event, status_class, host) end)
-      |> length()
+    count(@outbound_recent, [status_class, host], fn event ->
+      passes_outbound_filter?(event, status_class, host)
     end)
   end
 
@@ -246,14 +218,8 @@ defmodule Monitorex.Storage.ETS do
     consumer = Keyword.get(opts, :consumer)
     route = Keyword.get(opts, :route)
 
-    with_table(@inbound_recent, fn ->
-      @inbound_recent
-      |> :ets.tab2list()
-      |> Enum.reverse()
-      |> Enum.filter(fn {_ts, event} ->
-        passes_inbound_filter?(event, status_class, consumer, route)
-      end)
-      |> length()
+    count(@inbound_recent, [status_class, consumer, route], fn event ->
+      passes_inbound_filter?(event, status_class, consumer, route)
     end)
   end
 
@@ -287,7 +253,7 @@ defmodule Monitorex.Storage.ETS do
 
   defp write_outbound(event) do
     host = event.host || "unknown"
-    ts = System.system_time(:microsecond)
+    ts = event.timestamp
 
     update_aggregate(@outbound_hosts, host, event)
     update_aggregate(@outbound_endpoints, {host, event.path}, event)
@@ -305,7 +271,7 @@ defmodule Monitorex.Storage.ETS do
 
   defp write_inbound(event) do
     route_key = "#{event.method}:#{event.path}"
-    ts = System.system_time(:microsecond)
+    ts = event.timestamp
 
     update_aggregate(@inbound_routes, route_key, event)
 
@@ -322,6 +288,27 @@ defmodule Monitorex.Storage.ETS do
     if event.slow do
       :ets.insert(@inbound_slow, {ts, event})
     end
+  end
+
+  # `get_event/1` finds events by their timestamp. Two events can happen in the same
+  # microsecond, so the second one moves to the next free timestamp. The process
+  # remembers it, or a burst with one timestamp would try all of them for each event.
+  defp free_timestamp(timestamp) do
+    first =
+      case Process.get(@next_timestamp) do
+        {^timestamp, next} -> next
+        _ -> timestamp
+      end
+
+    free = first |> Stream.iterate(&(&1 + 1)) |> Enum.find(&free_timestamp?/1)
+    if free != timestamp, do: Process.put(@next_timestamp, {timestamp, free + 1})
+    free
+  end
+
+  defp free_timestamp?(timestamp) do
+    not Enum.any?(@event_tables, fn table ->
+      :ets.whereis(table) != :undefined and :ets.member(table, timestamp)
+    end)
   end
 
   defp update_aggregate(table, key, event) do
@@ -351,26 +338,6 @@ defmodule Monitorex.Storage.ETS do
         total_duration: agg.total_duration + (event.duration_ms || 0.0),
         last_seen: System.system_time(:microsecond)
     }
-  end
-
-  defp truncate_bodies(event) do
-    max = Application.get_env(:monitorex, :max_body_bytes, 10_000)
-
-    %{
-      event
-      | request_body: maybe_truncate(event.request_body, max),
-        response_body: maybe_truncate(event.response_body, max)
-    }
-  end
-
-  defp maybe_truncate(nil, _max), do: nil
-
-  defp maybe_truncate(body, max) when is_binary(body) do
-    if byte_size(body) > max do
-      binary_part(body, 0, max)
-    else
-      body
-    end
   end
 
   # ── Private: prune helpers ──
@@ -411,7 +378,7 @@ defmodule Monitorex.Storage.ETS do
       entries
       |> Enum.sort_by(fn {_key, ts} -> ts end, :asc)
       |> Enum.take(to_delete)
-      |> Enum.each(fn {key, _ts} -> :ets.delete(table, key) end)
+      |> Enum.each(fn {key, _ts} -> delete_aggregate(table, key) end)
     end
   end
 
@@ -431,222 +398,53 @@ defmodule Monitorex.Storage.ETS do
             table
           )
 
-        Enum.each(to_delete, &:ets.delete(table, &1))
+        Enum.each(to_delete, &delete_aggregate(table, &1))
     end
   end
 
-  defp compute_percentiles(:outbound) do
-    hosts =
-      case :ets.info(@outbound_hosts) do
-        :undefined -> []
-        _ -> Enum.uniq(:ets.foldl(fn {host, _}, acc -> [host | acc] end, [], @outbound_hosts))
-      end
-
-    samples_ok? = :ets.info(@outbound_duration_samples) != :undefined
-
-    Enum.each(hosts, fn host ->
-      samples =
-        if samples_ok? do
-          @outbound_duration_samples
-          |> :ets.lookup(host)
-          |> Enum.map(fn {^host, ms} -> ms end)
-          |> Enum.sort()
-        else
-          []
-        end
-
-      if length(samples) >= 10 do
-        {p50, p95, p99} = compute_percentile_values(samples)
-
-        case :ets.lookup(@outbound_hosts, host) do
-          [{^host, agg}] ->
-            :ets.insert(@outbound_hosts, {host, Map.merge(agg, %{p50: p50, p95: p95, p99: p99})})
-
-          _ ->
-            :ok
-        end
-
-        :ets.delete(@outbound_duration_samples, host)
-      end
-    end)
+  defp delete_aggregate(table, key) do
+    :ets.delete(table, key)
+    if samples = @samples[table], do: :ets.delete(samples, key)
   end
 
-  defp compute_percentiles(:inbound) do
-    routes =
-      case :ets.info(@inbound_routes) do
-        :undefined -> []
-        _ -> Enum.uniq(:ets.foldl(fn {key, _}, acc -> [key | acc] end, [], @inbound_routes))
+  # The newest samples stay, so that percentiles survive the cleanup
+  defp trim_samples(table) do
+    for {key, agg} <- rows(table) do
+      samples = samples(table, key)
+      excess = length(samples) - Summary.max_samples()
+
+      if excess > 0 do
+        # For readers that come before the samples are inserted again
+        :ets.insert(table, {key, Map.merge(agg, Summary.percentiles(agg, samples))})
+        :ets.delete(@samples[table], key)
+        :ets.insert(@samples[table], samples |> Enum.drop(excess) |> Enum.map(&{key, &1}))
       end
-
-    samples_ok? = :ets.info(@inbound_duration_samples) != :undefined
-
-    Enum.each(routes, fn route_key ->
-      samples =
-        if samples_ok? do
-          @inbound_duration_samples
-          |> :ets.lookup(route_key)
-          |> Enum.map(fn {^route_key, ms} -> ms end)
-          |> Enum.sort()
-        else
-          []
-        end
-
-      if length(samples) >= 10 do
-        {p50, p95, p99} = compute_percentile_values(samples)
-
-        case :ets.lookup(@inbound_routes, route_key) do
-          [{^route_key, agg}] ->
-            :ets.insert(
-              @inbound_routes,
-              {route_key, Map.merge(agg, %{p50: p50, p95: p95, p99: p99})}
-            )
-
-          _ ->
-            :ok
-        end
-
-        :ets.delete(@inbound_duration_samples, route_key)
-      end
-    end)
-  end
-
-  defp compute_percentile_values(sorted_samples) do
-    len = length(sorted_samples)
-    p50 = percentile(sorted_samples, len, 50)
-    p95 = percentile(sorted_samples, len, 95)
-    p99 = percentile(sorted_samples, len, 99)
-    {p50, p95, p99}
-  end
-
-  defp percentile(_samples, 0, _p), do: 0.0
-
-  defp percentile(samples, len, p) when len > 0 do
-    rank = max(1, round(len * p / 100))
-    Enum.at(samples, rank - 1)
+    end
   end
 
   # ── Private: read helpers ──
+
+  defp rows(table), do: with_table(table, fn -> :ets.tab2list(table) end)
+
+  # In the order of recording
+  defp samples(table, key) do
+    samples = @samples[table]
+    with_table(samples, fn -> samples |> :ets.lookup(key) |> Enum.map(&elem(&1, 1)) end)
+  end
+
+  defp count(table, filters, passes?) do
+    if Enum.all?(filters, &is_nil/1) do
+      # nil if the table does not exist
+      with size when not is_integer(size) <- :ets.info(table, :size), do: 0
+    else
+      table |> rows() |> Enum.count(fn {_ts, event} -> passes?.(event) end)
+    end
+  end
 
   defp with_table(table_name, fun) do
     case :ets.info(table_name) do
       :undefined -> []
       _ -> fun.()
-    end
-  end
-
-  defp build_host_entry(host, agg) do
-    requests = agg.requests || 0
-    errors = agg.errors || 0
-    total_duration = agg.total_duration || 0.0
-    avg_latency = if requests > 0, do: total_duration / requests, else: 0.0
-    error_rate = if requests > 0, do: errors / requests, else: 0.0
-
-    {p50, p95, p99} = compute_host_percentiles(host)
-
-    %{
-      host: host,
-      client: agg[:client],
-      requests: requests,
-      errors: errors,
-      error_rate: error_rate,
-      total_duration: total_duration,
-      avg_latency: avg_latency,
-      p50: p50,
-      p95: p95,
-      p99: p99
-    }
-  end
-
-  defp compute_host_percentiles(host) do
-    case :ets.info(@outbound_duration_samples) do
-      :undefined ->
-        {nil, nil, nil}
-
-      _ ->
-        samples =
-          @outbound_duration_samples
-          |> :ets.lookup(host)
-          |> Enum.map(fn {^host, ms} -> ms end)
-          |> Enum.sort()
-
-        case samples do
-          [] ->
-            {nil, nil, nil}
-
-          _ ->
-            {percentile(samples, length(samples), 50), percentile(samples, length(samples), 95),
-             percentile(samples, length(samples), 99)}
-        end
-    end
-  end
-
-  defp build_endpoint_entry(path, agg) do
-    requests = agg.requests || 0
-    errors = agg.errors || 0
-    total_duration = agg.total_duration || 0.0
-    avg_latency = if requests > 0, do: total_duration / requests, else: 0.0
-
-    %{
-      path: path,
-      requests: requests,
-      errors: errors,
-      total_duration: total_duration,
-      avg_latency: avg_latency,
-      last_seen: agg.last_seen
-    }
-  end
-
-  defp build_route_entry(route_key, agg) do
-    [method, path] = String.split(route_key, ":", parts: 2)
-    requests = agg.requests || 0
-    errors = agg.errors || 0
-    total_duration = agg.total_duration || 0.0
-    avg_latency = if requests > 0, do: total_duration / requests, else: 0.0
-    error_rate = if requests > 0, do: errors / requests, else: 0.0
-
-    {p50, p95, p99} = compute_route_percentiles(route_key)
-
-    %{
-      method: method,
-      path: path,
-      requests: requests,
-      errors: errors,
-      error_rate: error_rate,
-      total_duration: total_duration,
-      avg_latency: avg_latency,
-      p50: p50,
-      p95: p95,
-      p99: p99
-    }
-  end
-
-  defp compute_route_percentiles(route_key) do
-    case :ets.info(@inbound_duration_samples) do
-      :undefined ->
-        {nil, nil, nil}
-
-      _ ->
-        samples =
-          @inbound_duration_samples
-          |> :ets.lookup(route_key)
-          |> Enum.map(fn {^route_key, ms} -> ms end)
-          |> Enum.sort()
-
-        case samples do
-          [] ->
-            {nil, nil, nil}
-
-          _ ->
-            {percentile(samples, length(samples), 50), percentile(samples, length(samples), 95),
-             percentile(samples, length(samples), 99)}
-        end
-    end
-  end
-
-  defp lookup_inbound(timestamp) do
-    case :ets.lookup(@inbound_recent, timestamp) do
-      [{^timestamp, event}] -> event
-      [] -> nil
     end
   end
 
@@ -665,11 +463,6 @@ defmodule Monitorex.Storage.ETS do
     "#{event.method}:#{event.path}" == route_key
   end
 
-  defp parse_route_key(route_key) do
-    [method, path] = String.split(route_key, ":", parts: 2)
-    %{method: method, path: path}
-  end
-
   defp new_consumer_agg(event) do
     %{
       requests: 1,
@@ -686,21 +479,6 @@ defmodule Monitorex.Storage.ETS do
         errors: agg.errors + if(Event.error?(event), do: 1, else: 0),
         total_duration: agg.total_duration + (event.duration_ms || 0.0),
         last_seen: max(agg.last_seen, event.timestamp || 0)
-    }
-  end
-
-  defp finalize_consumer_agg(consumer, agg) do
-    requests = agg.requests
-    total_duration = agg.total_duration
-    avg_latency = if requests > 0, do: total_duration / requests, else: 0.0
-
-    %{
-      consumer: consumer,
-      requests: requests,
-      errors: agg.errors,
-      total_duration: total_duration,
-      avg_latency: avg_latency,
-      last_seen: agg.last_seen
     }
   end
 end
