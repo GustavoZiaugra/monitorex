@@ -223,7 +223,7 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
         td = total_duration || 0.0
 
         %{
-          host: String.replace_prefix(key, "host:", ""),
+          host: key |> String.replace_prefix("host:", "") |> Event.valid_utf8(),
           requests: req,
           errors: err,
           error_rate: if(req > 0, do: err / req, else: 0.0),
@@ -251,7 +251,7 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
         td = total_duration || 0.0
 
         %{
-          path: key |> String.split(":", parts: 3) |> Enum.at(2),
+          path: key |> String.split(":", parts: 3) |> Enum.at(2) |> Event.valid_utf8(),
           requests: req,
           errors: errors || 0,
           total_duration: td,
@@ -292,8 +292,8 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
         [method, path] = String.split(String.replace_prefix(key, "route:", ""), ":", parts: 2)
 
         %{
-          method: method,
-          path: path,
+          method: Event.valid_utf8(method),
+          path: Event.valid_utf8(path),
           requests: req,
           errors: err,
           error_rate: if(req > 0, do: err / req, else: 0.0),
@@ -318,7 +318,7 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
 
       Enum.map(rows, fn [key, requests, errors, total_duration, last_seen] ->
         %{
-          consumer: String.replace_prefix(key, "consumer:", ""),
+          consumer: key |> String.replace_prefix("consumer:", "") |> Event.valid_utf8(),
           requests: requests || 0,
           errors: errors || 0,
           total_duration: total_duration || 0.0,
@@ -367,7 +367,7 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
         td = total_duration || 0.0
 
         %{
-          consumer: consumer,
+          consumer: Event.valid_utf8(consumer),
           requests: req,
           errors: errors || 0,
           total_duration: td,
@@ -515,12 +515,14 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
            slow,
            dedup_key
          ]) do
-      %Event{
+      # The method stays a string: clients choose it, so it may not exist as an atom.
+      # Older versions stored text that is not valid UTF-8.
+      Event.sanitize(%Event{
         timestamp: timestamp,
         direction: safe_atom(direction),
         host: host,
         path: path,
-        method: safe_atom(method),
+        method: method,
         status: status,
         status_class: safe_atom(status_class),
         duration_ms: duration_ms,
@@ -534,7 +536,7 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
         error: nil,
         request_headers: nil,
         response_headers: nil
-      }
+      })
     end
 
     defp safe_atom(nil), do: nil

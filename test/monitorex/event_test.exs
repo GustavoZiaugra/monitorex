@@ -95,4 +95,42 @@ defmodule Monitorex.EventTest do
       assert Event.duration_ms(0) == 0.0
     end
   end
+
+  describe "sanitize/1" do
+    test "makes every text field valid UTF-8 and keeps the rest" do
+      bad = <<255, 254>>
+
+      event =
+        Event.sanitize(%Event{
+          source: :phoenix,
+          method: "GET" <> bad,
+          host: "h" <> bad,
+          path: "/p" <> bad,
+          full_url: "/p" <> bad,
+          consumer: bad <> "c",
+          error: bad,
+          status: 200,
+          request_headers: [{"x" <> bad, "v" <> bad}, {:accept, "ü"}, {"x-list", ["a"]}],
+          response_headers: nil,
+          response_body: bad
+        })
+
+      r = <<0xFFFD::utf8>>
+      assert %Event{source: :phoenix, status: 200, response_headers: nil} = event
+      assert event.method == "GET" <> r
+      assert event.host == "h" <> r
+      assert event.path == "/p" <> r
+      assert event.full_url == "/p" <> r
+      assert event.consumer == r <> "c"
+      assert event.error == r
+      assert event.request_headers == [{"x" <> r, "v" <> r}, {:accept, "ü"}, {"x-list", ["a"]}]
+      # A body can be binary data. It is stored as it is.
+      assert event.response_body == bad
+    end
+
+    test "keeps values that are not strings" do
+      event = %Event{consumer: :internal, request_headers: %{"a" => "b"}}
+      assert Event.sanitize(event) == event
+    end
+  end
 end

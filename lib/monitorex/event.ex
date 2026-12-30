@@ -140,6 +140,51 @@ defmodule Monitorex.Event do
     String.upcase(method)
   end
 
+  @doc false
+  # Everything that a client sends can hold bytes that are not UTF-8, and then the
+  # event could neither be encoded as JSON nor sent to a LiveView. Bodies are kept,
+  # because binary data is legitimate there.
+  @spec sanitize(event :: t()) :: t()
+  def sanitize(%__MODULE__{} = event) do
+    %{
+      event
+      | method: valid_utf8(event.method),
+        host: valid_utf8(event.host),
+        path: valid_utf8(event.path),
+        full_url: valid_utf8(event.full_url),
+        consumer: valid_utf8(event.consumer),
+        error: valid_utf8(event.error),
+        request_headers: valid_headers(event.request_headers),
+        response_headers: valid_headers(event.response_headers)
+    }
+  end
+
+  defp valid_headers(headers) when is_list(headers) do
+    Enum.map(headers, fn
+      {name, value} -> {valid_utf8(name), valid_utf8(value)}
+      other -> other
+    end)
+  end
+
+  defp valid_headers(headers), do: headers
+
+  @doc false
+  # `String.replace_invalid/1` needs Elixir 1.16. This replaces a run of invalid
+  # bytes with one replacement character. Values that are not strings are returned
+  # as they are.
+  @spec valid_utf8(value :: value) :: value when value: term()
+  def valid_utf8(value) when is_binary(value) do
+    if String.valid?(value) do
+      value
+    else
+      value
+      |> String.chunk(:valid)
+      |> Enum.map_join(&if(String.valid?(&1), do: &1, else: "\uFFFD"))
+    end
+  end
+
+  def valid_utf8(value), do: value
+
   @doc """
   Extracts the host from a `URI.t()` struct or a URL string.
 

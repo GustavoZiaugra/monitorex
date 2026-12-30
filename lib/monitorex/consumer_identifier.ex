@@ -8,8 +8,11 @@ defmodule Monitorex.ConsumerIdentifier do
   2. **Basic-auth username** - decoded from `authorization` header, password discarded
   3. **API key header** - value of `x-api-key` truncated to 8 characters
   4. **`nil`** - unknown / anonymous consumer
+
+  Bytes that are not valid UTF-8 are replaced, because clients choose these values.
   """
 
+  alias Monitorex.Event
   alias Plug.Conn
 
   @doc """
@@ -20,15 +23,17 @@ defmodule Monitorex.ConsumerIdentifier do
   @spec identify(conn :: Plug.Conn.t()) :: String.t() | nil
   def identify(conn) do
     # 1. Custom function from config (highest priority)
-    with nil <- custom_fn_result(conn) do
-      # 2. Basic-auth username
-      with nil <- extract_basic_auth_username(conn) do
-        # 3. x-api-key header (first 8 chars)
-        extract_api_key(conn)
+    consumer =
+      with nil <- custom_fn_result(conn) do
+        # 2. Basic-auth username
+        with nil <- extract_basic_auth_username(conn) do
+          # 3. x-api-key header (first 8 chars)
+          extract_api_key(conn)
+        end
       end
-    end
 
     # 4. nil is the implicit fallback from all three returning nil
+    Event.valid_utf8(consumer)
   end
 
   # ── Custom function ──
