@@ -6,6 +6,11 @@
 
 - `Monitorex.Storage.list_endpoints/0`, and an optional callback of the same name for
   storage backends.
+- `GET /monitorex/metrics`, which the README described, with the new
+  `Monitorex.MetricsPlug`. The metrics contain host names, paths and consumers. They
+  are mounted together with the REST API and are as open as it is: only the pipeline
+  protects them. `api_path: false` also disables them. The new `:metrics_path` option of
+  `http_dashboard/1` sets their path, enables them without the REST API, or disables them.
 
 ### Fixed
 
@@ -63,6 +68,32 @@
   backend. With SQLite, alerts never fired and the metrics were empty.
 - The health check answers while the Collector is busy, where it returned 500, and
   `uptime_seconds` is no longer always 0.
+- The alert configuration of the README works. Rules with `:condition` were ignored
+  without a message, and nothing read `:slack_webhook_url`, `:discord_webhook_url`
+  and `:smtp`. Rules without `:notifiers` now use these settings. **If you have such
+  a configuration, alerts will start to arrive after the upgrade.** `:op` defaults to
+  `:gt` and `:window_seconds` to 300. A rule that is not valid is reported in the log.
+- Alert metrics cover the requests of the last `:window_seconds`. They covered all
+  requests since the host was first seen, so an old burst of errors kept a rule
+  firing, and `:requests_per_min` was the total number of requests.
+- `:min_interval_seconds` of an alert rule is used. Only the global
+  `:alert_min_interval_seconds` was.
+- `:host_down` no longer fires for every host, and does not need `:threshold` and `:op`.
+- A mistake in an alert rule no longer crashes the Collector, which lost all data in
+  ETS each time.
+- `Monitorex.Alerts.add_rule/1` and `remove_rule/1` change which rules are evaluated.
+- A snoozed alert no longer fires or notifies until the snooze ends.
+- Alerts that fire at the same time are all kept in the history.
+- Email alerts are sent. The message was not valid for `gen_smtp`, and its results
+  were not understood. Logging in requires STARTTLS with a trusted certificate.
+- Slack, Discord and webhook alerts work without `hackney`, which was needed but not
+  documented. Alerts are also sent with the SQLite backend.
+- The health check no longer reports `degraded` once the recent tables are full, which
+  is their normal state. `uptime_seconds` is the uptime of the Collector instead of 0,
+  and the check answers while the Collector is busy.
+- The pipeline of the README, the guide and the installer accepts JSON, so that the
+  health check no longer answers 406 to `Accept: application/json`. Add `"json"` to
+  the `:accepts` plug of an existing pipeline if you need this.
 
 ### Changed
 
@@ -75,6 +106,11 @@
   `-shm`. The file no longer shrinks when events expire, but reuses the space.
 - Hosts and routes have a `:last_seen`, and all lists have a stable order.
 - The health check also returns `storage_backend` and `stored_events`.
+- The log messages of the notifiers no longer contain the URL of a webhook, which is a
+  secret.
+- In Prometheus, `monitorex_requests_total` and `monitorex_errors_total` have the type
+  `counter` instead of `gauge`.
+- `:alert_name` of an alert is always a string.
 
 ### Upgrade notes
 

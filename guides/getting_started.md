@@ -95,7 +95,7 @@ defmodule MyAppWeb.Router do
   # The dashboard adds CSRF protection to its own pages, so
   # protect_from_forgery is not needed here. It does no harm either.
   pipeline :monitoring do
-    plug :accepts, ["html"]
+    plug :accepts, ["html", "json"]
     plug :fetch_session
     plug :fetch_live_flash
   end
@@ -107,7 +107,8 @@ defmodule MyAppWeb.Router do
     pipe_through :monitoring
 
     # api_path: false — the REST API is unauthenticated and would otherwise
-    # mount at /api, colliding with your app's API scope.
+    # mount at /api, colliding with your app's API scope. This also disables
+    # the Prometheus metrics (see §4).
     http_dashboard api_path: false
   end
 end
@@ -182,6 +183,18 @@ The API also sends `Access-Control-Allow-Origin: *` on every response and
 answers `OPTIONS` preflights, so it is effectively public even if your
 dashboard scope is authenticated.
 
+The Prometheus metrics at `/monitorex/metrics` contain host names, paths and
+consumers, with no authentication of their own either. `api_path: false` disables
+them too. To use them, restrict the access in the pipeline or mount the plug under
+your own, above the scope of the dashboard:
+
+```elixir
+scope "/" do
+  pipe_through :metrics_auth  # for example a plug that checks a bearer token
+  get "/monitorex/metrics", Monitorex.MetricsPlug, []
+end
+```
+
 ## 5. Pipeline requirements
 
 Two things must be true of the pipeline the dashboard scope runs through:
@@ -200,8 +213,17 @@ The `:monitoring` pipeline in the example above satisfies both. Phoenix's
 `:browser` pipeline does too, unless you added a CSP plug to it.
 
 To restrict access, configure a `Monitorex.Resolver` or put the authentication
-plug of your app in the pipeline. The plug also covers the REST API and the
-health check; the resolver covers the pages and the CSV/JSON exports only.
+plug of your app in the pipeline. The plug also covers the REST API, the metrics
+and the health check; the resolver covers the pages and the CSV/JSON exports only.
+
+A load balancer cannot log in. If the pipeline requires it, mount the health check
+separately, above the scope of the dashboard:
+
+```elixir
+scope "/" do
+  get "/monitorex/health", Monitorex.HealthPlug, []
+end
+```
 
 ## 6. Deduplication (Tesla on Finch)
 

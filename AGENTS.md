@@ -43,14 +43,16 @@ lib/monitorex/
 ├── storage/              # Storage.Backend behaviour + ETS (default) + SQLite (optional)
 │                         #   summary.ex: what both backends must do in the same way
 ├── alerts.ex             # threshold evaluation + debounce + notifier dispatch
+├── alerts/               # rule validation (Rule), per-host traffic of the last minutes (Window)
 ├── alert_history.ex      # GenServer-backed ETS history store
-├── notifiers/            # Slack, Discord, Email notifier modules
+├── notifiers/            # Slack, Discord, Email notifier modules, HTTP client (hackney or :httpc)
 ├── api.ex                # REST API functions (query hosts, events, metrics)
 ├── api_plug.ex           # REST API plug (pagination, filtering)
 ├── exports.ex            # CSV/JSON export functions (Exports.export/2)
 ├── export_plug.ex        # export request routing plug
 ├── health.ex             # health check (collector status, ETS sizes, queue depths)
 ├── prometheus_exporter.ex # Prometheus text-format metrics
+├── metrics_plug.ex       # serves them at /monitorex/metrics
 ├── router.ex             # Phoenix Router macros for mounting
 ├── components/live/      # 8+ LiveView page modules + helpers
 ├── url_normalizer.ex     # URL → host/path extraction
@@ -62,8 +64,8 @@ lib/monitorex/
 
 ## Gotchas
 
-- **Webhook alerts:** `fire_webhook/2` strips internal fields (`:notifiers`, `:status`, `:acknowledged_at`, `:snoozed_until`, `:id`) from the alert map before JSON encoding. Adding new tuple-typed fields to the alert map requires the same treatment.
-- **Dialyzer:** One intentional ignore: `gen_smtp_client.send_blocking` in `notifiers/email.ex` — the runtime type is wider than the spec.
+- **Webhook alerts:** `sanitize_alert/1` strips internal fields (`:notifiers`, `:status`, `:acknowledged_at`, `:snoozed_until`, `:id`) from the alert map before JSON encoding. Adding new tuple-typed fields to the alert map requires the same treatment.
+- **Optional packages:** `hackney` and `gen_smtp` may be missing in the host app. Check with `Code.ensure_loaded?/1`; `Monitorex.MissingDependency.hide/1` simulates it in tests, and `Monitorex.TestSmtpServer` and `Monitorex.TestHttpServer` receive real notifications.
 - **Branch protection:** `main` requires 1 PR approval, conversation resolution, no force push, no direct deletion. Merge only via PR.
 - **No CI pipeline:** The README badge references a workflow that does not exist yet. Verify `mix test`, `mix dialyzer`, and `mix compile --warnings-as-errors` locally before merging.
 - **Elixir version:** supports `~> 1.15` (backward to OTP 26). Avoid 1.20+-only features.
