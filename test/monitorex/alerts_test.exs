@@ -2,6 +2,8 @@ defmodule Monitorex.AlertsTest do
   use ExUnit.Case, async: false
 
   alias Monitorex.Alerts
+  alias Monitorex.Alerts.Window
+  alias Monitorex.Event
 
   setup_all do
     # The host app's background Collector calls Alerts.evaluate/0 on its
@@ -36,7 +38,10 @@ defmodule Monitorex.AlertsTest do
         :monitorex_inbound_duration_samples,
         :monitorex_slow_outbound,
         :monitorex_slow_inbound,
-        :monitorex_alert_debounce
+        :monitorex_alert_debounce,
+        :monitorex_alert_hosts,
+        :monitorex_alert_counts,
+        :monitorex_alert_durations
       ],
       fn table ->
         try do
@@ -50,12 +55,24 @@ defmodule Monitorex.AlertsTest do
     :ok
   end
 
-  defp seed_hosts(hosts_data) do
-    :ets.new(:monitorex_outbound_hosts, [:public, :named_table, :set])
+  # Records the requests of each host, as the Collector does
+  defp seed_hosts(hosts) do
+    Window.create_tables()
 
-    Enum.each(hosts_data, fn {host, agg} ->
-      :ets.insert(:monitorex_outbound_hosts, {host, agg})
-    end)
+    for {host, seed} <- hosts, number <- 1..seed.requests do
+      status = if number <= seed.errors, do: 500, else: 200
+      ago = Map.get(seed, :seconds_ago, 0)
+
+      Window.record(
+        %Event{
+          direction: :outbound,
+          host: host,
+          status: status,
+          duration_ms: seed.total_duration / seed.requests
+        },
+        System.system_time(:second) - ago
+      )
+    end
   end
 
   describe "list_rules/0, add_rule/1, remove_rule/1" do
@@ -97,8 +114,7 @@ defmodule Monitorex.AlertsTest do
 
     test "triggers alert when error_rate exceeds threshold" do
       seed_hosts([
-        {"api.bad.com",
-         %{requests: 100, errors: 30, total_duration: 5000.0, last_seen: System.monotonic_time()}}
+        {"api.bad.com", %{requests: 100, errors: 30, total_duration: 5000.0}}
       ])
 
       Application.put_env(:monitorex, :alerts, [
@@ -123,8 +139,7 @@ defmodule Monitorex.AlertsTest do
 
     test "triggers alert when avg_latency exceeds threshold" do
       seed_hosts([
-        {"api.slow.com",
-         %{requests: 10, errors: 0, total_duration: 50_000.0, last_seen: System.monotonic_time()}}
+        {"api.slow.com", %{requests: 10, errors: 0, total_duration: 50_000.0}}
       ])
 
       Application.put_env(:monitorex, :alerts, [
@@ -148,8 +163,7 @@ defmodule Monitorex.AlertsTest do
 
     test "does not trigger when metric is below threshold" do
       seed_hosts([
-        {"api.healthy.com",
-         %{requests: 100, errors: 1, total_duration: 3000.0, last_seen: System.monotonic_time()}}
+        {"api.healthy.com", %{requests: 100, errors: 1, total_duration: 3000.0}}
       ])
 
       Application.put_env(:monitorex, :alerts, [
@@ -176,7 +190,7 @@ defmodule Monitorex.AlertsTest do
            requests: 5,
            errors: 0,
            total_duration: 500.0,
-           last_seen: System.monotonic_time() - System.convert_time_unit(600, :second, :native)
+           seconds_ago: 600
          }}
       ])
 
@@ -200,8 +214,7 @@ defmodule Monitorex.AlertsTest do
 
     test "debounce prevents duplicate alerts within min_interval" do
       seed_hosts([
-        {"api.noisy.com",
-         %{requests: 100, errors: 50, total_duration: 5000.0, last_seen: System.monotonic_time()}}
+        {"api.noisy.com", %{requests: 100, errors: 50, total_duration: 5000.0}}
       ])
 
       Application.put_env(:monitorex, :alerts, [
@@ -225,11 +238,9 @@ defmodule Monitorex.AlertsTest do
     end
 
     test "evaluates multiple hosts independently" do
-      now = System.monotonic_time()
-
       seed_hosts([
-        {"api.bad.com", %{requests: 100, errors: 30, total_duration: 5000.0, last_seen: now}},
-        {"api.good.com", %{requests: 100, errors: 1, total_duration: 3000.0, last_seen: now}}
+        {"api.bad.com", %{requests: 100, errors: 30, total_duration: 5000.0}},
+        {"api.good.com", %{requests: 100, errors: 1, total_duration: 3000.0}}
       ])
 
       Application.put_env(:monitorex, :alerts, [
@@ -256,11 +267,7 @@ defmodule Monitorex.AlertsTest do
          %{
            requests: 10,
            errors: 0,
-           total_duration: 1000.0,
-           p50: 50.0,
-           p95: 90.0,
-           p99: 2500.0,
-           last_seen: System.monotonic_time()
+           total_duration: 25_000.0
          }}
       ])
 
@@ -284,8 +291,7 @@ defmodule Monitorex.AlertsTest do
 
     test "triggers alert when requests_per_min exceeds threshold" do
       seed_hosts([
-        {"api.busy.com",
-         %{requests: 500, errors: 0, total_duration: 1000.0, last_seen: System.monotonic_time()}}
+        {"api.busy.com", %{requests: 600, errors: 0, total_duration: 1000.0}}
       ])
 
       Application.put_env(:monitorex, :alerts, [
@@ -308,8 +314,7 @@ defmodule Monitorex.AlertsTest do
 
     test "supports less-than operator" do
       seed_hosts([
-        {"api.quiet.com",
-         %{requests: 5, errors: 0, total_duration: 5000.0, last_seen: System.monotonic_time()}}
+        {"api.quiet.com", %{requests: 5, errors: 0, total_duration: 5000.0}}
       ])
 
       Application.put_env(:monitorex, :alerts, [
@@ -332,8 +337,7 @@ defmodule Monitorex.AlertsTest do
 
     test "webhook notifier fires asynchronously" do
       seed_hosts([
-        {"api.bad.com",
-         %{requests: 100, errors: 50, total_duration: 5000.0, last_seen: System.monotonic_time()}}
+        {"api.bad.com", %{requests: 100, errors: 50, total_duration: 5000.0}}
       ])
 
       Application.put_env(:monitorex, :alerts, [
@@ -358,8 +362,7 @@ defmodule Monitorex.AlertsTest do
 
     test "webhook handles 2xx, non-2xx and error responses" do
       seed_hosts([
-        {"api.bad.com",
-         %{requests: 100, errors: 50, total_duration: 5000.0, last_seen: System.monotonic_time()}}
+        {"api.bad.com", %{requests: 100, errors: 50, total_duration: 5000.0}}
       ])
 
       on_exit(fn -> Application.delete_env(:monitorex, :alerts) end)
@@ -411,8 +414,7 @@ defmodule Monitorex.AlertsTest do
 
     test "evaluate handles unknown metric gracefully" do
       seed_hosts([
-        {"api.example.com",
-         %{requests: 10, errors: 0, total_duration: 100.0, last_seen: System.monotonic_time()}}
+        {"api.example.com", %{requests: 10, errors: 0, total_duration: 100.0}}
       ])
 
       Application.put_env(:monitorex, :alerts, [
@@ -430,13 +432,25 @@ defmodule Monitorex.AlertsTest do
       Application.delete_env(:monitorex, :alerts)
     end
 
-    test "evaluate handles missing outbound hosts table" do
-      try do
-        :ets.delete(:monitorex_outbound_hosts)
-      rescue
-        _ -> :ok
-      end
+    test "old errors do not fire when the requests of the window succeed" do
+      seed_hosts([
+        {"api.example.com",
+         %{requests: 100, errors: 100, total_duration: 500_000.0, seconds_ago: 1800}},
+        {"api.example.com", %{requests: 20, errors: 0, total_duration: 200.0}}
+      ])
 
+      Application.put_env(:monitorex, :alerts, [
+        %{name: "errors", metric: :error_rate, threshold: 0.05, window_seconds: 60},
+        %{name: "latency", metric: :high_latency, threshold: 1000, window_seconds: 60},
+        %{name: "p99", metric: :p99_latency_ms, threshold: 1000, window_seconds: 60},
+        %{name: "rate", metric: :requests_per_min, threshold: 50, window_seconds: 60}
+      ])
+
+      on_exit(fn -> Application.delete_env(:monitorex, :alerts) end)
+      assert Alerts.evaluate() == []
+    end
+
+    test "evaluate handles missing tables" do
       Application.put_env(:monitorex, :alerts, [
         %{
           name: "High error rate",
@@ -455,8 +469,7 @@ defmodule Monitorex.AlertsTest do
 
   defp assert_notifier_fires(module, key) do
     seed_hosts([
-      {"api.#{key}.com",
-       %{requests: 100, errors: 50, total_duration: 5000.0, last_seen: System.monotonic_time()}}
+      {"api.#{key}.com", %{requests: 100, errors: 50, total_duration: 5000.0}}
     ])
 
     :meck.new(module, [:unstick, :passthrough])

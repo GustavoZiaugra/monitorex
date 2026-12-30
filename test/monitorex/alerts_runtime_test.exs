@@ -7,14 +7,10 @@ defmodule Monitorex.AlertsRuntimeTest do
     # Clean config env
     Application.delete_env(:monitorex, :alerts)
 
-    # Reset Alerts state without stopping the GenServer (avoids supervisor restart issues)
-    if Process.whereis(Alerts) do
-      :sys.replace_state(Alerts, fn _state ->
-        %{rules: [], debounce_table: create_debounce_table()}
-      end)
-    else
-      {:ok, _pid} = Alerts.start_link([])
-    end
+    if Process.whereis(Alerts) == nil, do: {:ok, _pid} = Alerts.start_link([])
+    remove_all = fn -> Enum.each(Alerts.list_rules(), &Alerts.remove_rule(&1.name)) end
+    remove_all.()
+    on_exit(fn -> if Process.whereis(Alerts), do: remove_all.() end)
 
     :ok
   end
@@ -54,16 +50,17 @@ defmodule Monitorex.AlertsRuntimeTest do
     assert :not_found = Alerts.remove_rule("nonexistent")
   end
 
-  defp create_debounce_table do
-    table = :monitorex_alert_debounce
+  test "names match whether they are atoms or strings, as alerts show them" do
+    Application.put_env(:monitorex, :alerts, [
+      %{name: :high_error_rate, condition: :error_rate, threshold: 0.05}
+    ])
 
-    case :ets.info(table) do
-      :undefined ->
-        :ets.new(table, [:public, :named_table, :set])
+    on_exit(fn -> Application.delete_env(:monitorex, :alerts) end)
 
-      _ ->
-        :ets.delete_all_objects(table)
-        table
-    end
+    Alerts.add_rule(%{name: "high_error_rate", condition: :error_rate, threshold: 0.5})
+    assert [%{threshold: 0.5}] = Alerts.list_rules()
+
+    assert :ok = Alerts.remove_rule(:high_error_rate)
+    assert Alerts.list_rules() == []
   end
 end
