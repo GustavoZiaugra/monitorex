@@ -28,7 +28,8 @@ defmodule Monitorex.MixProject do
 
   def application do
     [
-      extra_applications: [:logger],
+      # :inets and :ssl are for alert notifications without hackney
+      extra_applications: [:logger, :inets, :ssl],
       mod: {Monitorex.Application, []}
     ]
   end
@@ -50,6 +51,8 @@ defmodule Monitorex.MixProject do
           Monitorex,
           Monitorex.Event,
           Monitorex.Router,
+          Monitorex.HealthPlug,
+          Monitorex.MetricsPlug,
           Monitorex.Layouts,
           Monitorex.Assets,
           Monitorex.Authentication,
