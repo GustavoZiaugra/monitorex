@@ -71,9 +71,7 @@ defmodule Monitorex.ClusterPage do
   @spec list_recent_outbound(keyword()) :: [map()]
   def list_recent_outbound(opts \\ []) do
     if cluster_enabled?() do
-      limit = Keyword.get(opts, :limit, 50)
-
-      Cluster.merge_recent(Cluster.fetch_from_all_nodes(:list_recent_outbound, [opts]), limit)
+      merge_recent(:list_recent_outbound, opts)
     else
       Storage.list_recent_outbound(opts)
     end
@@ -141,9 +139,7 @@ defmodule Monitorex.ClusterPage do
   @spec list_recent_inbound(keyword()) :: [map()]
   def list_recent_inbound(opts \\ []) do
     if cluster_enabled?() do
-      limit = Keyword.get(opts, :limit, 50)
-
-      Cluster.merge_recent(Cluster.fetch_from_all_nodes(:list_recent_inbound, [opts]), limit)
+      merge_recent(:list_recent_inbound, opts)
     else
       Storage.list_recent_inbound(opts)
     end
@@ -161,5 +157,18 @@ defmodule Monitorex.ClusterPage do
     else
       Storage.count_recent_inbound(opts)
     end
+  end
+
+  # An offset counts merged events. It is not known how many of them each node has,
+  # so every node returns its newest ones from the start.
+  defp merge_recent(function, opts) do
+    limit = Keyword.get(opts, :limit, 50)
+    offset = Keyword.get(opts, :offset, 0)
+    node_opts = Keyword.merge(opts, limit: limit + offset, offset: 0)
+
+    function
+    |> Cluster.fetch_from_all_nodes([node_opts])
+    |> Cluster.merge_recent(limit + offset)
+    |> Enum.drop(offset)
   end
 end
