@@ -515,7 +515,8 @@ end
 ## Health check
 
 `GET /monitorex/health`, also below the mount point, returns 200, or 503 if the Collector does not run
-or has more than 10,000 events waiting. If the pipeline of the dashboard rejects your probe, because it
+or has more than 10,000 events waiting. The `status` is `degraded`, still with 200, when more than 1,000 events
+wait or when the storage backend cannot store events (`storage_ok` is `false`). If the pipeline of the dashboard rejects your probe, because it
 requires a login or answers 406 to `Accept: application/json`, mount the plug separately, above the
 scope of the dashboard:
 

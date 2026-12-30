@@ -146,8 +146,15 @@ defmodule Monitorex.Collector do
   # The supervisor gives up after a few crashes, and then the application stops, and
   # with it the node in a release.
   defp with_storage(action, fun) do
-    fun.(Storage.backend())
+    failures = Failures.count()
+    call_storage(action, fun)
+    # For `Monitorex.Health`. The SQLite backend reports its failures itself
+    Process.put(:monitorex_storage_ok, Failures.count() == failures)
     :ok
+  end
+
+  defp call_storage(action, fun) do
+    fun.(Storage.backend())
   rescue
     exception -> Failures.warn(action, "#{action} failed: #{Exception.message(exception)}")
   catch

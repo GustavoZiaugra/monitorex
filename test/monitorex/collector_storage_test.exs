@@ -28,6 +28,15 @@ defmodule Monitorex.CollectorStorageTest do
     def list_hosts, do: []
   end
 
+  defmodule FailingBackend do
+    @moduledoc false
+    def record_event(_event), do: raise("disk on fire")
+    def prune, do: :ok
+    def list_hosts, do: []
+    def count_recent_outbound(_opts), do: 0
+    def count_recent_inbound(_opts), do: 0
+  end
+
   defmodule SlowBackend do
     @moduledoc false
     def record_event(_event), do: receive(do: (:continue -> :ok))
@@ -122,6 +131,44 @@ defmodule Monitorex.CollectorStorageTest do
       cleanup(pid)
       assert Process.alive?(pid)
       assert Storage.list_hosts() == []
+    end)
+  end
+
+  test "the health check tells when events are not stored, and when they are again" do
+    blocker = Path.join(temporary_directory(), "file")
+    File.write!(blocker, "")
+    use_sqlite_path(Path.join(blocker, "data.db"))
+    Application.put_env(:monitorex, :storage_backend, SQLite)
+
+    capture_log(fn ->
+      pid = start_collector()
+      assert %{status: :healthy, storage_ok: true} = Health.check()
+
+      Collector.handle_event(event([]))
+      :sys.get_state(pid)
+      assert %{status: :degraded, storage_ok: false} = Health.check()
+
+      # Also while a later failure is only counted and not logged
+      cleanup(pid)
+      Collector.handle_event(event([]))
+      :sys.get_state(pid)
+      assert %{status: :degraded, storage_ok: false} = Health.check()
+
+      use_sqlite_path(Path.join(temporary_directory(), "data.db"))
+      Collector.handle_event(event([]))
+      :sys.get_state(pid)
+      assert %{status: :healthy, storage_ok: true} = Health.check()
+    end)
+  end
+
+  test "the health check tells when a backend raises" do
+    Application.put_env(:monitorex, :storage_backend, FailingBackend)
+
+    capture_log(fn ->
+      pid = start_collector()
+      Collector.handle_event(event([]))
+      :sys.get_state(pid)
+      assert %{status: :degraded, storage_ok: false} = Health.check()
     end)
   end
 
