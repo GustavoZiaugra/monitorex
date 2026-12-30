@@ -5,12 +5,17 @@ defmodule Monitorex.HealthPlug do
   Used by load balancers, Kubernetes liveness probes, and external
   monitoring systems.  No authentication required.
 
+  The status code is 200 while `Monitorex.Health.check/0` returns `:healthy` or
+  `:degraded`, and 503 for `:unhealthy`.
+
   ## Usage
 
-  In your router:
+  `Monitorex.Router.http_dashboard/1` mounts it at `/monitorex/health`, inside the
+  scope and the pipeline of the dashboard. For probes that the pipeline does not let
+  through, mount it in a scope of its own, above the scope of the dashboard:
 
       scope "/" do
-        forward "/monitorex/health", Monitorex.HealthPlug
+        get "/monitorex/health", Monitorex.HealthPlug, []
       end
   """
 

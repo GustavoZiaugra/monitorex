@@ -318,7 +318,7 @@ defmodule Mix.Tasks.Monitorex.InstallTest do
       router = file_content(igniter, "lib/test_web/router.ex")
 
       assert router =~ "pipeline :monitoring do"
-      assert router =~ ~s|plug(:accepts, ["html"])|
+      assert router =~ ~s|plug(:accepts, ["html", "json"])|
       assert router =~ "plug(:fetch_session)"
       assert router =~ "plug(:fetch_live_flash)"
       refute router =~ "protect_from_forgery"

@@ -48,7 +48,7 @@ defmodule Monitorex.BrowserApp do
       alias Monitorex.BrowserApp.HostController
 
       pipeline :dashboard do
-        plug(:accepts, ["html"])
+        plug(:accepts, if(browser?, do: ["html"], else: ["html", "json"]))
         plug(:fetch_session)
         plug(:fetch_live_flash)
 

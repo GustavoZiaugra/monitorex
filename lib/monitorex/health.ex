@@ -6,10 +6,16 @@ defmodule Monitorex.Health do
   overall health of the monitoring pipeline.  Designed for load balancer
   probes, Kubernetes liveness checks, and operational dashboards.
 
+  ## Status
+
+    * `:healthy` — the Collector runs and keeps up
+    * `:degraded` — more than 1,000 messages wait in its queue
+    * `:unhealthy` — the Collector does not run, or more than 10,000 messages wait
+
   ## Usage
 
       iex> Monitorex.Health.check()
-      %{status: :healthy, uptime: ..., ets_table_sizes: %{}, ...}
+      %{status: :healthy, uptime_seconds: 42, ets_table_sizes: %{}, ...}
   """
 
   alias Monitorex.Storage
@@ -29,12 +35,10 @@ defmodule Monitorex.Health do
   tables stay empty with any other backend than `Monitorex.Storage.ETS`.
   """
   def check do
-    collector = Process.whereis(Monitorex.Collector)
-    {msg_queue, uptime} = collector_figures(collector)
-    collector_alive = collector != nil
+    {collector_alive, msg_queue, uptime} = collector_info()
 
     ets_sizes = ets_table_sizes()
-    status = compute_status(collector_alive, msg_queue, ets_sizes)
+    status = compute_status(collector_alive, msg_queue)
 
     %{
       status: status,
@@ -52,20 +56,6 @@ defmodule Monitorex.Health do
     }
   end
 
-  # This must not send a message to the Collector, which would time out exactly when
-  # its queue is long.
-  defp collector_figures(collector) do
-    case collector && Process.info(collector, [:message_queue_len, :dictionary]) do
-      nil ->
-        {0, 0}
-
-      [message_queue_len: length, dictionary: dictionary] ->
-        now = System.monotonic_time()
-        started_at = Keyword.get(dictionary, :monitorex_started_at, now)
-        {length, System.convert_time_unit(now - started_at, :native, :second)}
-    end
-  end
-
   @doc false
   def ets_table_sizes do
     Map.new(@tables, fn table ->
@@ -79,22 +69,23 @@ defmodule Monitorex.Health do
     end)
   end
 
-  defp compute_status(true, msg_queue, _ets) when msg_queue > 10_000, do: :unhealthy
-  defp compute_status(true, msg_queue, _ets) when msg_queue > 1_000, do: :degraded
-
-  defp compute_status(true, _msg_queue, ets) do
-    outbound_recent = Map.get(ets, :monitorex_outbound_recent, 0)
-    inbound_recent = Map.get(ets, :monitorex_inbound_recent, 0)
-    max_recent = Application.get_env(:monitorex, :max_recent, 500)
-
-    if outbound_recent > max_recent * 0.9 or inbound_recent > max_recent * 0.9 do
-      :degraded
+  # `Process.info/2` answers while the Collector is busy. A call would wait for its
+  # queue, so the check would fail exactly when the queue is the problem.
+  defp collector_info do
+    with pid when is_pid(pid) <- Process.whereis(Monitorex.Collector),
+         [message_queue_len: queue, dictionary: dictionary] <-
+           Process.info(pid, [:message_queue_len, :dictionary]) do
+      now = System.monotonic_time(:second)
+      {true, queue, now - Keyword.get(dictionary, :monitorex_started_at, now)}
     else
-      :healthy
+      nil -> {false, 0, 0}
     end
   end
 
-  defp compute_status(false, _msg_queue, _ets), do: :unhealthy
+  defp compute_status(false, _msg_queue), do: :unhealthy
+  defp compute_status(true, msg_queue) when msg_queue > 10_000, do: :unhealthy
+  defp compute_status(true, msg_queue) when msg_queue > 1_000, do: :degraded
+  defp compute_status(true, _msg_queue), do: :healthy
 
   defp total_ets_memory(_ets) do
     Enum.reduce(@tables, 0, fn table, acc ->

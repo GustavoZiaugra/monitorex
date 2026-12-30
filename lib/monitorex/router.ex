@@ -9,7 +9,7 @@ defmodule Monitorex.Router do
         import Monitorex.Router
 
         pipeline :monitoring do
-          plug :accepts, ["html"]
+          plug :accepts, ["html", "json"]
           plug :fetch_session
           plug :fetch_live_flash
         end
@@ -32,11 +32,27 @@ defmodule Monitorex.Router do
   |---|---|
   | Pages | pipeline, `Monitorex.Resolver`, `:on_mount` hooks |
   | `/export/:page/:format` | pipeline, `Monitorex.Resolver` |
-  | REST API, health check | pipeline only |
+  | REST API, `/monitorex/metrics`, `/monitorex/health` | pipeline only |
 
   An `:on_mount` hook of your own does not run for the exports. If it decides who
   may see the dashboard, also configure a `Monitorex.Resolver` or put a plug with
   the same check in the pipeline.
+
+  ## Health check and metrics
+
+  `/monitorex/health` and `/monitorex/metrics` are below the path of the scope and run
+  through its pipeline. If the pipeline requires a login, or its `:accepts` plug does
+  not list the format that a probe asks for, the probe gets an error. Mount the plugs
+  in a scope of their own then, above the scope of the dashboard:
+
+      scope "/" do
+        get "/monitorex/health", Monitorex.HealthPlug, []
+      end
+
+      scope "/" do
+        pipe_through :metrics_auth
+        get "/monitorex/metrics", Monitorex.MetricsPlug, []
+      end
   """
 
   @doc """
@@ -57,6 +73,12 @@ defmodule Monitorex.Router do
       `Monitorex.MountOptions` leaves the layout with its default unprefixed
       hrefs and `/live` socket path.
     * `:api_path` — API mount path (default: `"/api"`). Set to `nil` or `false` to disable the REST API entirely.
+    * `:metrics_path` — path of the Prometheus metrics, `Monitorex.MetricsPlug`. They
+      contain host names, paths and consumers, and only the pipeline protects them, as
+      with the REST API. So the default is `"/monitorex/metrics"` with the REST API, and
+      no metrics if `:api_path` is `nil` or `false`. Set a path to serve the metrics
+      without the REST API, or `false` to disable them.
+    * `:health_path` — path of the health check (default: `"/monitorex/health"`)
 
   ## Example
 
@@ -67,7 +89,8 @@ defmodule Monitorex.Router do
       get "/monitorex/health", Monitorex.HealthPlug, :call
       get "/dashboard-assets/*path", Monitorex.Assets, :call
 
-      # REST API (outside live_session, no auth)
+      # Prometheus metrics and REST API (outside live_session, no auth)
+      get "/monitorex/metrics", Monitorex.MetricsPlug, :call
       forward "/api", Monitorex.ApiPlug
 
       # The following routes also have CSRF protection
@@ -93,8 +116,19 @@ defmodule Monitorex.Router do
     on_mount = Keyword.get(opts, :on_mount, [Monitorex.Authentication, Monitorex.MountOptions])
     api_path = Keyword.get(opts, :api_path, "/api")
 
+    api? = api_path not in [nil, false]
+    metrics_path = Keyword.get(opts, :metrics_path, api? && "/monitorex/metrics")
+
+    metrics_route =
+      if metrics_path do
+        quote do
+          # Prometheus metrics (no auth)
+          get(unquote(metrics_path), Monitorex.MetricsPlug, :call)
+        end
+      end
+
     api_forward =
-      if api_path not in [nil, false] do
+      if api? do
         quote do
           # REST API (separate pipeline, no auth)
           forward(unquote(api_path), Monitorex.ApiPlug)
@@ -110,10 +144,11 @@ defmodule Monitorex.Router do
       # Register asset routes
       get(unquote(assets_path <> "/*path"), Monitorex.Assets, :call)
 
+      unquote(metrics_route)
       unquote(api_forward)
 
       scope "/" do
-        pipe_through(Monitorex.CSRFProtection)
+        pipe_through([Monitorex.HTMLFormat, Monitorex.CSRFProtection])
 
         # Downloadable CSV/JSON, for the users that the resolver lets in
         get("/export/:page/:format", Monitorex.ExportPlug, :call)
