@@ -215,8 +215,8 @@ This is **required**, not optional, whenever Tesla runs on Finch:
 config :monitorex, :clients, [:tesla, :finch]
 ```
 
-The `:clients` list must contain **both** `:tesla` and `:finch` for the dedup
-table to be created. Req traffic is already covered by `:finch`; add other
+The `:clients` list must contain **both** `:tesla` and `:finch`. The request is
+then recorded as a `:finch` event. Req traffic is already covered by `:finch`; add other
 clients only if they emit their own telemetry events.
 
 ## 7. Body capture and slow-request tracing
@@ -224,6 +224,9 @@ clients only if they emit their own telemetry events.
 `store_request_body` / `store_response_body` default to `false`. Without them,
 the timeline detail pane shows request/response **headers** but empty
 **bodies** — it looks broken, but Monitorex is just not storing bodies.
+
+Only the bodies of **outbound** requests can be captured. Phoenix does not keep the
+bodies of inbound requests, so inbound events never have any.
 
 ```elixir
 config :monitorex,
@@ -275,7 +278,7 @@ memory. With `api_path: false` the REST API endpoints are disabled by design.
 | The page reloads again and again, or never updates | The LiveView socket does not receive the session | Pass `connect_info: [session: @session_options]` to `socket "/live"` in your endpoint and `plug :fetch_session` in the pipeline (see §5) |
 | Script blocked / CSP violation | `strict-dynamic` CSP; Monitorex scripts have no nonce | Serve the dashboard through a pipeline without your CSP plug (see §5) |
 | Outbound counts are 2× | Tesla on Finch adapter without dedup | `config :monitorex, :clients, [:tesla, :finch]` (see §6) |
-| Empty bodies in the detail pane | Body capture off by default | `store_request_body: true`, `store_response_body: true` (see §7) |
+| Empty bodies of outbound requests in the detail pane | Body capture off by default | `store_request_body: true`, `store_response_body: true` (see §7) |
 | `?selected=` deep link shows nothing | Event evicted from the 500-event recent buffer | Raise `:max_recent`, or check before cleanup (see §8) |
 | All data gone after restart | ETS (in-memory) is the default backend | Enable the SQLite backend (see §8) |
 | `/api` collides with your API scope | REST API defaults to `/api`, unauthenticated | `http_dashboard api_path: false` (see §4) |
