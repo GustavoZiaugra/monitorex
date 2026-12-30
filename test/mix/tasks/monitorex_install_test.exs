@@ -324,5 +324,69 @@ defmodule Mix.Tasks.Monitorex.InstallTest do
       refute router =~ "protect_from_forgery"
       assert router =~ "pipe_through(:monitoring)"
     end
+
+    test "a second run leaves the router alone" do
+      igniter = project() |> run_install() |> apply_igniter!()
+
+      for argv <- [["--yes"], ["--path", "/admin/mx", "--yes"]] do
+        second = run_install(igniter, argv)
+        assert_unchanged(second, "lib/test_web/router.ex")
+        assert_unchanged(second, "config/config.exs")
+        assert Enum.any?(second.notices, &(&1 =~ "already mounted"))
+        assert second.warnings == []
+      end
+    end
+
+    test "leaves a dashboard that was mounted by hand alone" do
+      for call <- ["http_dashboard()", "Monitorex.Router.http_dashboard(api_path: false)"] do
+        router = """
+        defmodule TestWeb.Router do
+          use Phoenix.Router
+          require Monitorex.Router
+          import Monitorex.Router
+
+          scope "/", host: "monitoring." do
+            #{call}
+          end
+        end
+        """
+
+        igniter = @mix_exs |> project("import Config\n", router) |> run_install()
+        content = file_content(igniter, "lib/test_web/router.ex")
+        assert length(String.split(content, "http_dashboard")) == 2
+        assert length(String.split(content, "import Monitorex.Router")) == 2
+        assert file_content(igniter, "config/config.exs") =~ "sources: [:tesla, :finch, :phoenix]"
+      end
+    end
+
+    test "gives the path a leading slash" do
+      for path <- ["admin/mx", "/admin/mx", "/admin/mx/", "admin/mx/"] do
+        router =
+          project()
+          |> run_install(["--path", path, "--yes"])
+          |> file_content("lib/test_web/router.ex")
+
+        assert router =~ ~s|scope "/admin/mx" do|
+      end
+    end
+
+    test "tells where the REST API goes" do
+      router = """
+      defmodule TestWeb.Router do
+        use Phoenix.Router
+
+        scope "/api" do
+          get "/users", UserController, :index
+        end
+      end
+      """
+
+      igniter =
+        @mix_exs |> project("import Config\n", router) |> run_install(["--path", "/ops", "--yes"])
+
+      assert [warning] = igniter.warnings
+      assert warning =~ ~s|scope "/ops/api" do|
+      assert warning =~ "before the dashboard scope"
+    end
   end
 end
