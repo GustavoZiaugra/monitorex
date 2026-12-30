@@ -8,15 +8,35 @@ defmodule Monitorex.Router do
         use Phoenix.Router
         import Monitorex.Router
 
+        pipeline :monitoring do
+          plug :accepts, ["html"]
+          plug :fetch_session
+          plug :fetch_live_flash
+        end
+
         scope "/monitorex" do
+          pipe_through :monitoring
           http_dashboard []
         end
       end
 
-  The pipeline that runs the dashboard routes must include
-  `:protect_from_forgery` (or `Plug.CSRFProtection`). The dashboard layout
-  reads the CSRF token to authenticate the LiveView socket connection, and the
-  LiveView client sends it back as `_csrf_token`.
+  Any pipeline that fetches the session works, including the `:browser` pipeline
+  of a Phoenix application. The dashboard adds CSRF protection to its own pages,
+  because the LiveView socket only accepts connections that send the CSRF token of
+  the session. It does not matter whether the pipeline already contains
+  `:protect_from_forgery`.
+
+  ## Access
+
+  | Routes | Protected by |
+  |---|---|
+  | Pages | pipeline, `Monitorex.Resolver`, `:on_mount` hooks |
+  | `/export/:page/:format` | pipeline, `Monitorex.Resolver` |
+  | REST API, health check | pipeline only |
+
+  An `:on_mount` hook of your own does not run for the exports. If it decides who
+  may see the dashboard, also configure a `Monitorex.Resolver` or put a plug with
+  the same check in the pipeline.
   """
 
   @doc """
@@ -44,18 +64,25 @@ defmodule Monitorex.Router do
 
   This generates:
 
+      get "/monitorex/health", Monitorex.HealthPlug, :call
+      get "/dashboard-assets/*path", Monitorex.Assets, :call
+
+      # REST API (outside live_session, no auth)
+      forward "/api", Monitorex.ApiPlug
+
+      # The following routes also have CSRF protection
+
+      # Exports (same access as the dashboard, see `Monitorex.Resolver`)
+      get "/export/:page/:format", Monitorex.ExportPlug, :call
+
       live_session :monitorex_dashboard,
         root_layout: {Monitorex.Layouts, :root},
         on_mount: [Monitorex.Authentication, Monitorex.MountOptions],
         session: {Monitorex.MountOptions, :session, ["/dashboard-assets", "/live"]} do
-        get "/dashboard-assets/*path", Monitorex.Assets, :call
         live "/", Monitorex.DashboardLive, :index
         live "/:page", Monitorex.DashboardLive, :index
         live "/:page/:host", Monitorex.DashboardLive, :index
       end
-
-      # API routes (outside live_session, no auth)
-      forward "/api", Monitorex.ApiPlug
   """
   defmacro http_dashboard(opts \\ []) do
     live_view = Keyword.get(opts, :live_view, Monitorex.DashboardLive)
@@ -80,22 +107,27 @@ defmodule Monitorex.Router do
       # Health check endpoint (no auth)
       get(unquote(health_path), Monitorex.HealthPlug, :call)
 
-      # Export endpoint (no auth — generates downloadable CSV/JSON)
-      get("/export/:page/:format", Monitorex.ExportPlug, :call)
-
       # Register asset routes
       get(unquote(assets_path <> "/*path"), Monitorex.Assets, :call)
 
       unquote(api_forward)
 
-      # Define the live session with root layout and authentication
-      live_session :monitorex_dashboard,
-        root_layout: unquote(layout),
-        on_mount: unquote(on_mount),
-        session: {Monitorex.MountOptions, :session, [unquote(assets_path), unquote(socket_path)]} do
-        live("/", unquote(live_view), :index)
-        live("/:page", unquote(live_view), :index)
-        live("/:page/:host", unquote(live_view), :index)
+      scope "/" do
+        pipe_through(Monitorex.CSRFProtection)
+
+        # Downloadable CSV/JSON, for the users that the resolver lets in
+        get("/export/:page/:format", Monitorex.ExportPlug, :call)
+
+        # Define the live session with root layout and authentication
+        live_session :monitorex_dashboard,
+          root_layout: unquote(layout),
+          on_mount: unquote(on_mount),
+          session:
+            {Monitorex.MountOptions, :session, [unquote(assets_path), unquote(socket_path)]} do
+          live("/", unquote(live_view), :index)
+          live("/:page", unquote(live_view), :index)
+          live("/:page/:host", unquote(live_view), :index)
+        end
       end
     end
   end

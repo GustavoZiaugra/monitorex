@@ -2,9 +2,16 @@ defmodule Monitorex.Authentication do
   @moduledoc """
   Phoenix LiveView `on_mount` hook for the Monitorex dashboard.
 
-  Reads the current user from the session (placed there by a Plug that calls
-  `resolve_user/1`), calls `resolve_access/1` on the configured resolver, and
-  enforces the returned access level.
+  Asks the configured `Monitorex.Resolver` for the user of the request and for
+  their access level, and enforces that level. The exports use the same rules.
+
+  `c:Monitorex.Resolver.resolve_user/1` runs while the page is requested, with the
+  `Plug.Conn` of that request. The LiveView connects later over a WebSocket, where
+  there is no `Plug.Conn`, so the page carries the user to it in encrypted form.
+  `c:Monitorex.Resolver.resolve_access/1` runs on every mount.
+
+  If the session of your application contains a map under `"monitorex_user"`, that
+  map is the user, and `resolve_user/1` is not called.
 
   ## Configuration
 
@@ -16,30 +23,68 @@ defmodule Monitorex.Authentication do
   import Phoenix.LiveView
   import Phoenix.Component
 
+  alias Phoenix.Token
+  alias Plug.Conn
+
+  @token_key "monitorex_user_token"
+  @token_salt "monitorex user"
+
   @doc false
   def on_mount(:default, _params, session, socket) do
-    resolver = Application.get_env(:monitorex, :resolver, Monitorex.Resolver.Default)
-
-    user =
-      case session do
-        %{"monitorex_user" => %{} = user} -> user
-        _ -> resolver.resolve_user(%Plug.Conn{})
-      end
-
+    user = user_from_session(session, socket)
     socket = assign(socket, :current_user, user)
 
-    case resolver.resolve_access(user) do
+    case resolve_access(user) do
       :all ->
         {:cont, socket}
 
       :read_only ->
         {:cont, assign(socket, :read_only, true)}
 
-      {:forbidden, path} when is_binary(path) ->
+      {:forbidden, path} ->
         {:halt, redirect(socket, to: path)}
-
-      {:forbidden, _path} ->
-        {:halt, redirect(socket, to: "/")}
     end
   end
+
+  @doc false
+  # The part of the LiveView session that tells `on_mount/4` who made the request.
+  # The LiveView session is signed but readable in the page, hence the encryption.
+  # It does not expire by itself: the LiveView session around it does.
+  @spec session(Conn.t()) :: %{optional(String.t()) => String.t()}
+  def session(%Conn{private: %{phoenix_endpoint: endpoint}} = conn) do
+    %{@token_key => Token.encrypt(endpoint, @token_salt, resolve_user(conn))}
+  end
+
+  def session(%Conn{}), do: %{}
+
+  @doc false
+  # The access level of the user who makes the request
+  @spec access(Conn.t()) :: :all | :read_only | {:forbidden, String.t()}
+  def access(%Conn{} = conn), do: conn |> resolve_user() |> resolve_access()
+
+  defp user_from_session(%{@token_key => token}, socket) do
+    {:ok, user} = Token.decrypt(socket.endpoint, @token_salt, token, max_age: :infinity)
+    user
+  end
+
+  defp user_from_session(%{"monitorex_user" => %{} = user}, _socket), do: user
+
+  # A `live_session` that does not use `Monitorex.MountOptions.session/3`. The
+  # resolver gets a request with an empty session, as from a visitor.
+  defp user_from_session(_session, _socket) do
+    resolve_user(%Conn{private: %{plug_session: %{}, plug_session_fetch: :done}})
+  end
+
+  defp resolve_user(%Conn{private: %{plug_session: %{"monitorex_user" => %{} = user}}}), do: user
+  defp resolve_user(conn), do: resolver().resolve_user(conn)
+
+  defp resolve_access(user) do
+    case resolver().resolve_access(user) do
+      access when access in [:all, :read_only] -> access
+      {:forbidden, path} when is_binary(path) -> {:forbidden, path}
+      {:forbidden, _path} -> {:forbidden, "/"}
+    end
+  end
+
+  defp resolver, do: Application.get_env(:monitorex, :resolver, Monitorex.Resolver.Default)
 end

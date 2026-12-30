@@ -12,19 +12,33 @@ defmodule Monitorex.ExportPlug do
   ## Supported pages
 
   See `Monitorex.Exports` for page names and field definitions.
+
+  ## Access
+
+  The configured `Monitorex.Resolver` decides, as for the dashboard. Users whom it
+  forbids access are redirected to its path. `:read_only` users can export.
   """
 
   import Plug.Conn
 
+  alias Monitorex.Authentication
   alias Monitorex.ClusterPage
   alias Monitorex.Exports
   alias Monitorex.Storage
+  alias Phoenix.Controller
 
   @doc false
   def init(opts), do: opts
 
   @doc false
   def call(conn, _opts) do
+    case Authentication.access(conn) do
+      {:forbidden, path} -> Controller.redirect(conn, to: path)
+      access when access in [:all, :read_only] -> export(conn)
+    end
+  end
+
+  defp export(conn) do
     page = conn.params["page"]
     format = conn.params["format"]
 

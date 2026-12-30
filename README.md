@@ -70,9 +70,8 @@ The installer detects from your application's AST:
 
 It writes the `config :monitorex, :sources` config, adds `import Monitorex.Router` plus a
 `scope` + `pipe_through :monitoring` mount in your router, and maps Req applications to the
-`:finch` source. The mount uses a dedicated `:monitoring` pipeline **without** `protect_from_forgery`
-so the dashboard assets aren't rejected with a 403 (see the installation guide). The manual
-steps below remain fully supported — the installer automates them, it does not replace them.
+`:finch` source. The mount uses a dedicated `:monitoring` pipeline, so it does not depend on the
+plugs of your `:browser` pipeline (see the installation guide). The manual steps below remain fully supported — the installer automates them, it does not replace them.
 
 ### Manual installation
 
@@ -113,10 +112,10 @@ config :monitorex, :clients, [:tesla, :finch]
 
 ### 2. Mount the dashboard in your router
 
-The dashboard scope needs a pipeline **without** `protect_from_forgery` (it
-rejects the cross-origin script GET with a 403 on `app.js`; CSS is unaffected)
-and **without** your app's CSP plug (Monitorex scripts carry no nonce). Mount on
-a dedicated host or a path prefix:
+The dashboard scope needs a pipeline that fetches the session, **without** your
+app's CSP plug (Monitorex scripts carry no nonce). The dashboard adds CSRF
+protection to its own pages, so the pipeline works with and without
+`protect_from_forgery`. Mount on a dedicated host or a path prefix:
 
 ```elixir
 # lib/my_app_web/router.ex
@@ -124,7 +123,7 @@ defmodule MyAppWeb.Router do
   use MyAppWeb, :router
   import Monitorex.Router
 
-  # Dashboard pipeline — mirrors :browser minus protect_from_forgery / CSP.
+  # Dashboard pipeline — mirrors :browser minus CSP.
   pipeline :monitoring do
     plug :accepts, ["html"]
     plug :fetch_session
@@ -166,9 +165,9 @@ scope "/monitoring" do
 end
 ```
 
-Make sure the pipeline includes `:protect_from_forgery` (or
-`Plug.CSRFProtection`) so the dashboard can read the CSRF token it needs to
-establish the LiveView socket connection.
+The LiveView socket needs the session of your app. In your endpoint, pass the
+options of `Plug.Session` to it, as a generated Phoenix application does:
+`socket "/live", Phoenix.LiveView.Socket, websocket: [connect_info: [session: @session_options]]`.
 
 ## Configuration
 
@@ -204,8 +203,8 @@ defmodule MyApp.MonitorexResolver do
 
   @impl true
   def resolve_user(conn) do
-    # Return a map with user info from your session/auth system
-    case get_session(conn, :current_user) do
+    # Return a small map with user info from your session/auth system
+    case Plug.Conn.get_session(conn, :current_user) do
       nil -> %{id: nil, name: "guest"}
       user -> %{id: user.id, name: user.name}
     end
@@ -231,6 +230,21 @@ config :monitorex, :resolver, MyApp.MonitorexResolver
 
 If no resolver is configured, a default resolver grants full access (`:all`).
 
+`resolve_access/1` returns one of:
+
+- `:all` — full access
+- `:read_only` — every page and the exports, but no acknowledging or snoozing of alerts
+- `{:forbidden, path}` — redirect to `path`
+
+The resolver protects the dashboard pages and the CSV/JSON exports. It does **not** protect the
+[REST API](#rest-api) and the health check, which only run through the pipeline of the scope. An
+`:on_mount` hook of your own protects the pages but not the exports, so also configure a resolver or
+use a plug in the pipeline.
+
+`resolve_user/1` runs when a page is requested. A page that is already open keeps its user until it
+is loaded again, so look up the current state of the user in `resolve_access/1` if a logout must
+take effect sooner.
+
 ### Consumer Identification
 
 Monitorex identifies inbound consumers by priority:
@@ -255,6 +269,18 @@ config :monitorex, :clients, [:tesla, :finch]
 ### Request/Response Detail Capture
 
 Monitorex can capture HTTP headers and bodies for detailed inspection.
+
+**URL redaction**
+
+User names and passwords in URLs (`https://user:password@host`) are never stored. The values of
+query parameters with sensitive names are replaced, whether the name is in upper or lower case. Your
+own list replaces the default one:
+
+```elixir
+# The default
+config :monitorex, :sensitive_query_params,
+  ~w(key token api_key apikey secret password auth access_token refresh_token)
+```
 
 **Header redaction**
 

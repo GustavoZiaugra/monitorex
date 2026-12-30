@@ -113,8 +113,11 @@ defmodule Monitorex.DashboardLive do
     page_name = resolve_page(params)
     component = Map.get(@pages, page_name, @pages[@default_page])
 
+    # After the URL parameters, so that they cannot replace these values
     page_assigns =
-      build_page_assigns(params, page_name) |> Map.put_new(:mount_prefix, mount_prefix(socket))
+      build_page_assigns(params, page_name)
+      |> Map.put(:mount_prefix, mount_prefix(socket))
+      |> put_read_only(socket)
 
     socket
     |> assign(:page, component)
@@ -137,6 +140,12 @@ defmodule Monitorex.DashboardLive do
   defp atomize_keys(map) do
     Map.new(map, fn {k, v} -> {String.to_existing_atom(k), v} end)
   end
+
+  defp put_read_only(page_assigns, %{assigns: %{read_only: true}}) do
+    Map.put(page_assigns, :read_only, true)
+  end
+
+  defp put_read_only(page_assigns, _socket), do: Map.delete(page_assigns, :read_only)
 
   defp mount_prefix(socket) do
     Map.get(socket.assigns, :mount_prefix, "/")

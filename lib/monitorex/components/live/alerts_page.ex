@@ -3,7 +3,8 @@ defmodule Monitorex.Components.Live.AlertsPage do
   LiveComponent that renders the Alert Center dashboard page.
 
   Displays currently firing alerts, alert history, and provides
-  acknowledge and snooze actions.
+  acknowledge and snooze actions. With `read_only` set, those actions are not
+  offered, and their events change nothing.
   """
 
   use Phoenix.LiveComponent
@@ -13,7 +14,7 @@ defmodule Monitorex.Components.Live.AlertsPage do
   alias Monitorex.Components.Core
 
   @impl true
-  def update(_assigns, socket) do
+  def update(assigns, socket) do
     firing_count = AlertHistory.firing_count()
     firing = AlertHistory.list_history(status: :firing, limit: 50)
     history = AlertHistory.list_history(limit: 100)
@@ -21,6 +22,7 @@ defmodule Monitorex.Components.Live.AlertsPage do
 
     socket =
       socket
+      |> assign(:read_only, if(assigns[:read_only], do: true, else: false))
       |> assign(:firing_count, firing_count)
       |> assign(:firing, firing)
       |> assign(:history, history)
@@ -29,6 +31,13 @@ defmodule Monitorex.Components.Live.AlertsPage do
       |> assign(:per_page, 20)
 
     {:ok, socket}
+  end
+
+  # A client can send these events without a button
+  @impl true
+  def handle_event(event, _params, %{assigns: %{read_only: true}} = socket)
+      when event in ["acknowledge", "snooze"] do
+    {:noreply, socket}
   end
 
   @impl true
@@ -89,7 +98,7 @@ defmodule Monitorex.Components.Live.AlertsPage do
               <div class="alert-reason"><%= alert.reason %></div>
               <div class="alert-time"><%= format_time(alert.timestamp) %></div>
             </div>
-            <div class="alert-card-actions">
+            <div :if={!@read_only} class="alert-card-actions">
               <button class="btn-ack" phx-click="acknowledge" phx-value-id={alert.id} phx-target={@myself}>Acknowledge</button>
               <button class="btn-snooze" phx-click="snooze" phx-value-id={alert.id} phx-value-minutes="15" phx-target={@myself}>Snooze 15m</button>
               <button class="btn-snooze" phx-click="snooze" phx-value-id={alert.id} phx-value-minutes="60" phx-target={@myself}>Snooze 1h</button>

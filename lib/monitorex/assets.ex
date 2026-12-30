@@ -64,8 +64,14 @@ defmodule Monitorex.Assets do
   a reverse proxy, or a custom `assets_path`. The router route pattern (e.g.
   `get "/dashboard-assets/*path"`) guarantees the request reached this plug
   only under the configured asset mount path.
+
+  The files are public and the same for everyone, so `protect_from_forgery` may
+  be in the pipeline: these responses are exempt from its check that scripts are
+  not loaded by other sites.
   """
   def call(conn, _opts) do
+    conn = put_private(conn, :plug_skip_csrf_protection, true)
+
     cond do
       ends_with?(conn.path_info, ["app.css"]) -> serve_css(conn)
       ends_with?(conn.path_info, ["app.js"]) -> serve_js(conn)
