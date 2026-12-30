@@ -123,7 +123,7 @@ defmodule Monitorex.EventHandler do
         duration_ms: Event.duration_ms(measurements.duration),
         timestamp: System.system_time(:microsecond),
         dedup_key: {pid, ts},
-        error: inspect(metadata[:reason] || metadata[:kind] || "Tesla exception"),
+        error: error_text(metadata[:reason] || metadata[:kind] || "Tesla exception"),
         request_headers: req_headers,
         response_headers: nil
       },
@@ -238,7 +238,7 @@ defmodule Monitorex.EventHandler do
             duration_ms: Event.duration_ms(measurements.duration),
             timestamp: System.system_time(:microsecond),
             dedup_key: {pid, ts},
-            error: inspect(metadata[:reason] || metadata[:result] || "Finch exception"),
+            error: error_text(metadata[:reason] || metadata[:result] || "Finch exception"),
             request_headers: redact_headers_from_metadata(request.headers || []),
             response_headers: nil
           },
@@ -349,9 +349,9 @@ defmodule Monitorex.EventHandler do
 
   defp finch_error(metadata) do
     case metadata[:result] do
-      {:error, reason, _acc} -> inspect(reason)
-      {:error, reason} -> inspect(reason)
-      _ -> if metadata[:error], do: inspect(metadata[:error]), else: nil
+      {:error, reason, _acc} -> error_text(reason)
+      {:error, reason} -> error_text(reason)
+      _ -> if metadata[:error], do: error_text(metadata[:error]), else: nil
     end
   end
 
@@ -413,7 +413,7 @@ defmodule Monitorex.EventHandler do
             duration_ms: duration_ms,
             timestamp: System.system_time(:microsecond),
             dedup_key: {pid, ts},
-            error: inspect(metadata[:reason] || metadata[:error] || "Finch exception"),
+            error: error_text(metadata[:reason] || metadata[:error] || "Finch exception"),
             request_headers: redact_headers_from_metadata(request.headers || []),
             response_headers: nil,
             slow: false
@@ -564,7 +564,7 @@ defmodule Monitorex.EventHandler do
         timestamp: System.system_time(:microsecond),
         request_headers: redact_headers_from_metadata(metadata[:headers] || []),
         response_headers: nil,
-        error: inspect(metadata[:error] || "Req exception")
+        error: error_text(metadata[:error] || "Req exception")
       },
       metadata
     )
@@ -669,6 +669,9 @@ defmodule Monitorex.EventHandler do
 
   defp to_binary(body) when is_list(body), do: IO.iodata_to_binary(body)
   defp to_binary(_), do: nil
+
+  # Errors can quote the URL of the request
+  defp error_text(reason), do: reason |> inspect() |> URLRedactor.redact_text()
 
   # Converts a URI struct or string URL to a string
   defp url_to_string(%URI{} = uri), do: URI.to_string(uri)
