@@ -11,7 +11,23 @@ defmodule Monitorex.ExportPlug do
 
   ## Supported pages
 
-  See `Monitorex.Exports` for page names and field definitions.
+  The names of the pages: `outbound_overview`, `outbound_recent`, `host_detail`,
+  `inbound_overview`, `inbound_consumers`, `inbound_recent`, `route_detail`, and
+  `timeline`.
+
+  The query string holds what the page shows, as the export buttons send it:
+
+    * `host_detail` needs `host`
+    * `route_detail` takes `route`, such as `GET:/users`; without it, all consumers
+      are exported
+    * `timeline` takes `direction` (default: `outbound`), `search`, `status`, and
+      `method`
+    * `outbound_overview` takes `node`
+    * `outbound_recent` takes `host` and `status_class`
+    * `inbound_recent` takes `consumer`, `route`, and `status_class`
+
+  Exports of events hold at most 500 events. A search of the timeline covers the
+  whole recent buffer.
 
   ## Access
 
@@ -23,9 +39,11 @@ defmodule Monitorex.ExportPlug do
 
   alias Monitorex.Authentication
   alias Monitorex.ClusterPage
+  alias Monitorex.Components.Live.Helpers
   alias Monitorex.Exports
-  alias Monitorex.Storage
   alias Phoenix.Controller
+
+  @max_events 500
 
   @doc false
   def init(opts), do: opts
@@ -42,7 +60,7 @@ defmodule Monitorex.ExportPlug do
     page = conn.params["page"]
     format = conn.params["format"]
 
-    data = fetch_data(page)
+    data = fetch_data(page, Helpers.page_params(conn.params))
 
     case {data, format} do
       {_, fmt} when fmt not in ["csv", "json"] ->
@@ -83,40 +101,61 @@ defmodule Monitorex.ExportPlug do
     end
   end
 
-  defp fetch_data("outbound_overview") do
-    ClusterPage.list_hosts()
+  defp fetch_data("outbound_overview", params) do
+    hosts = ClusterPage.list_hosts()
+    if node = params[:node], do: Enum.filter(hosts, &(&1.host == node)), else: hosts
   end
 
-  defp fetch_data("outbound_recent") do
-    ClusterPage.list_recent_outbound(limit: 500)
+  defp fetch_data("outbound_recent", params) do
+    ClusterPage.list_recent_outbound(
+      host: params[:host],
+      status_class: Helpers.parse_status_class(params[:status_class]),
+      limit: @max_events
+    )
   end
 
-  defp fetch_data("host_detail") do
-    # Will be re-fetched per host if needed
-    []
+  defp fetch_data("host_detail", %{host: host}) do
+    for endpoint <- ClusterPage.list_endpoints_for_host(host) do
+      %{requests: requests, errors: errors} = endpoint
+      Map.put(endpoint, :error_rate, if(requests > 0, do: errors / requests, else: 0.0))
+    end
   end
 
-  defp fetch_data("inbound_overview") do
-    ClusterPage.list_routes()
+  defp fetch_data("inbound_overview", _params), do: ClusterPage.list_routes()
+  defp fetch_data("inbound_consumers", _params), do: ClusterPage.list_consumers()
+
+  defp fetch_data("inbound_recent", params) do
+    ClusterPage.list_recent_inbound(
+      consumer: params[:consumer],
+      route: params[:route],
+      status_class: Helpers.parse_status_class(params[:status_class]),
+      limit: @max_events
+    )
   end
 
-  defp fetch_data("inbound_consumers") do
-    ClusterPage.list_consumers()
+  defp fetch_data("timeline", params) do
+    direction = params[:direction] || "outbound"
+    limit = max(@max_events, Helpers.search_limit(direction))
+
+    events =
+      case direction do
+        "outbound" -> ClusterPage.list_recent_outbound(limit: limit)
+        "inbound" -> ClusterPage.list_recent_inbound(limit: limit)
+        _unknown -> []
+      end
+
+    Helpers.filter_events(events, params)
   end
 
-  defp fetch_data("inbound_recent") do
-    ClusterPage.list_recent_inbound(limit: 500)
+  defp fetch_data("route_detail", %{route: route}) do
+    # The storage raises for a key that is not "METHOD:/path"
+    if route =~ ":", do: ClusterPage.list_consumers_for_route(route), else: []
   end
 
-  defp fetch_data("timeline") do
-    Storage.list_recent_outbound(limit: 500)
-  end
+  # Links from before the route was part of the URL
+  defp fetch_data("route_detail", _params), do: ClusterPage.list_consumers()
 
-  defp fetch_data("route_detail") do
-    ClusterPage.list_consumers()
-  end
-
-  defp fetch_data(_), do: []
+  defp fetch_data(_page, _params), do: []
 
   defp export_fields_for("outbound_overview"),
     do: [:host, :client, :requests, :errors, :error_rate, :avg_latency, :p50, :p95, :p99]
