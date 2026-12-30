@@ -84,9 +84,53 @@ defmodule Monitorex.URLRedactorTest do
                "https://api.example.com/health?"
     end
 
-    test "handles mixed case param names (exact match only)" do
-      assert URLRedactor.redact("https://api.example.com?Key=value&API_KEY=value") ==
-               "https://api.example.com?Key=value&API_KEY=value"
+    test "matches param names in any case and keeps them as written" do
+      assert URLRedactor.redact("https://api.example.com?Key=value&API_KEY=value&Page=1") ==
+               "https://api.example.com?Key=%5BREDACTED%5D&API_KEY=%5BREDACTED%5D&Page=1"
+    end
+  end
+
+  describe "user info" do
+    test "is removed with and without a query string" do
+      assert URLRedactor.redact("http://user:s3cret@api.example.com:8080/v1") ==
+               "http://api.example.com:8080/v1"
+
+      assert URLRedactor.redact("http://user:s3cret@api.example.com/v1?page=1&key=abc") ==
+               "http://api.example.com/v1?page=1&key=%5BREDACTED%5D"
+    end
+
+    test "is removed when it is only a token or contains an at sign" do
+      assert URLRedactor.redact("https://ghp_token@api.example.com") == "https://api.example.com"
+
+      assert URLRedactor.redact("https://a@b:c@d@api.example.com/x") ==
+               "https://api.example.com/x"
+    end
+
+    test "is removed when the URL has no host or no scheme" do
+      assert URLRedactor.redact("http://user:s3cret@/v1") == "http:///v1"
+      assert URLRedactor.redact("//user:s3cret@api.example.com/v1") == "//api.example.com/v1"
+    end
+
+    test "is not confused with an at sign after the host" do
+      for url <- ["https://api.example.com/@user/x", "https://api.example.com/x?mail=a@b.c#d@e"] do
+        assert URI.parse(URLRedactor.redact(url)).host == "api.example.com"
+      end
+
+      assert URLRedactor.redact("https://api.example.com/@user/x") ==
+               "https://api.example.com/@user/x"
+    end
+  end
+
+  describe "redact_text/1" do
+    test "removes the user info of every URL in a text" do
+      assert URLRedactor.redact_text(
+               ~s(no scheme in "http://user:s3cret@a.example/x", tried https://t0ken@b.example.)
+             ) == ~s(no scheme in "http://a.example/x", tried https://b.example.)
+    end
+
+    test "keeps other text, such as addresses" do
+      text = "mail ops@example.com about https://api.example.com/@user"
+      assert URLRedactor.redact_text(text) == text
     end
   end
 
@@ -99,6 +143,13 @@ defmodule Monitorex.URLRedactorTest do
     test "respects custom sensitive param names from config" do
       assert URLRedactor.redact("https://api.example.com/v1?custom_secret=xxx&page=1") ==
                "https://api.example.com/v1?custom_secret=%5BREDACTED%5D&page=1"
+    end
+
+    test "matches custom names in any case" do
+      Application.put_env(:monitorex, :sensitive_query_params, ["X-Signature"])
+
+      assert URLRedactor.redact("https://api.example.com/v1?x-signature=a&X-SIGNATURE=b") ==
+               "https://api.example.com/v1?x-signature=%5BREDACTED%5D&X-SIGNATURE=%5BREDACTED%5D"
     end
 
     test "does not use defaults when custom config is set" do

@@ -1662,4 +1662,92 @@ defmodule Monitorex.EventHandlerTest do
       assert Application.get_env(:monitorex, :slow_request_threshold_ms) == 50
     end
   end
+
+  describe "credentials in outbound URLs" do
+    @url "http://user:s3cret@api.example.com/v1/items?API_KEY=abcdef"
+
+    test "are not stored for successful requests" do
+      for metadata <- [
+            %{env: %{url: @url, method: :get, status: 200, headers: []}},
+            %{url: URI.parse(@url), method: :get, status: 200}
+          ] do
+        event =
+          EventHandler.handle_tesla_event(
+            [:tesla, :request, :stop],
+            %{duration: 1_000},
+            metadata,
+            []
+          )
+
+        assert event.host == "api.example.com"
+        refute inspect(event) =~ "s3cret"
+        refute inspect(event) =~ "abcdef"
+      end
+
+      event =
+        EventHandler.handle_req_event(
+          [:req, :request, :pipeline, :stop],
+          %{duration: 1_000},
+          %{url: URI.parse(@url), method: :get, status: 200},
+          []
+        )
+
+      refute inspect(event) =~ "s3cret"
+    end
+
+    test "are not stored with an error" do
+      reason = %ArgumentError{message: "invalid scheme for url: #{@url}"}
+      measurements = %{duration: 1_000}
+      env = %{url: @url, method: :get, headers: []}
+
+      request = %{
+        method: "GET",
+        scheme: :http,
+        host: "api.example.com",
+        port: 80,
+        path: "/v1/items",
+        query: nil,
+        headers: [],
+        body: nil
+      }
+
+      events = [
+        EventHandler.handle_tesla_event(
+          [:tesla, :request, :exception],
+          measurements,
+          %{env: env, reason: reason},
+          []
+        ),
+        EventHandler.handle_finch_event(
+          [:finch, :request, :stop],
+          measurements,
+          %{request: request, result: {:error, reason}},
+          []
+        ),
+        EventHandler.handle_finch_event(
+          [:finch, :request, :exception],
+          measurements,
+          %{request: request, reason: reason},
+          []
+        ),
+        EventHandler.handle_finch_recv_event(
+          [:finch, :recv, :exception],
+          measurements,
+          %{request: request, reason: reason},
+          []
+        ),
+        EventHandler.handle_req_event(
+          [:req, :request, :pipeline, :error],
+          measurements,
+          %{url: URI.parse(@url), method: :get, error: reason},
+          []
+        )
+      ]
+
+      for event <- events do
+        assert event.error =~ "invalid scheme for url: http://api.example.com/v1/items"
+        refute inspect(event) =~ "s3cret"
+      end
+    end
+  end
 end
