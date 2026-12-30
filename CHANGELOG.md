@@ -177,6 +177,8 @@ Installer and guide:
 
 - Request counts can fall and error rates can rise, because duplicates are gone and
   failures are counted. Review the thresholds of your alerts.
+- `resolve_access/1` of your resolver now runs every 2 seconds for each open page.
+  Keep it fast, for example without a slow query.
 - Outbound endpoints can have other names than before. Rows of the SQLite backend
   keep the old ones.
 
