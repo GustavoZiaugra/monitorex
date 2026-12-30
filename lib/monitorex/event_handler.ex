@@ -19,8 +19,8 @@ defmodule Monitorex.EventHandler do
   Parses the metadata and measurements into a `Monitorex.Event` struct with
   source `:tesla` and direction `:outbound`.
 
-  The URL is normalised via `UrlNormalizer.normalize/1` and sensitive query
-  parameters are redacted via `URLRedactor.redact/1`.
+  Credentials are removed from the URL via `URLRedactor.redact/1`, and it is
+  normalised via `UrlNormalizer.normalize/1`.
 
   ## Telemetry metadata shape
 
@@ -63,7 +63,6 @@ defmodule Monitorex.EventHandler do
       end
 
     normalized_url = UrlNormalizer.normalize(url_str)
-    redacted_url = URLRedactor.redact(normalized_url)
     %URI{host: host, path: path} = URI.parse(normalized_url)
 
     tag_slow_request(
@@ -73,7 +72,7 @@ defmodule Monitorex.EventHandler do
         method: method,
         host: host,
         path: path,
-        full_url: redacted_url,
+        full_url: normalized_url,
         status: status,
         status_class: Event.classify_status(status || 0),
         duration_ms: Event.duration_ms(measurements.duration),
@@ -108,7 +107,6 @@ defmodule Monitorex.EventHandler do
       end
 
     normalized_url = if url_str != "unknown", do: UrlNormalizer.normalize(url_str), else: url_str
-    redacted_url = URLRedactor.redact(normalized_url)
 
     tag_slow_request(
       %Event{
@@ -117,7 +115,7 @@ defmodule Monitorex.EventHandler do
         method: method,
         host: URI.parse(normalized_url).host,
         path: URI.parse(normalized_url).path,
-        full_url: redacted_url,
+        full_url: normalized_url,
         status: nil,
         status_class: :server_error,
         duration_ms: Event.duration_ms(measurements.duration),
@@ -525,7 +523,6 @@ defmodule Monitorex.EventHandler do
     resp_headers = redact_headers_from_metadata(metadata[:resp_headers] || [])
 
     normalized_url = UrlNormalizer.normalize(url_str)
-    redacted_url = URLRedactor.redact(normalized_url)
 
     tag_slow_request(
       %Event{
@@ -534,7 +531,7 @@ defmodule Monitorex.EventHandler do
         method: method,
         host: host,
         path: path,
-        full_url: redacted_url,
+        full_url: normalized_url,
         status: metadata.status,
         status_class: Event.classify_status(metadata.status || 0),
         duration_ms: Event.duration_ms(measurements.duration),
@@ -557,7 +554,7 @@ defmodule Monitorex.EventHandler do
         method: method,
         host: uri.host,
         path: uri.path,
-        full_url: URLRedactor.redact(url_str),
+        full_url: url_str,
         status: nil,
         status_class: :server_error,
         duration_ms: Event.duration_ms(measurements.duration),
@@ -642,7 +639,7 @@ defmodule Monitorex.EventHandler do
   defp redact_headers_from_metadata([]), do: []
 
   defp redact_headers_from_metadata(headers) when is_list(headers) do
-    HeaderRedactor.redact_headers(headers)
+    headers |> HeaderRedactor.redact_headers() |> redact_header_urls()
   end
 
   defp redact_headers_from_metadata(headers) when is_map(headers) do
@@ -650,7 +647,16 @@ defmodule Monitorex.EventHandler do
     |> Enum.flat_map(fn {name, values} when is_list(values) ->
       Enum.map(values, &{name, &1})
     end)
-    |> HeaderRedactor.redact_headers()
+    |> redact_headers_from_metadata()
+  end
+
+  # Headers such as `location` and `referer` hold URLs
+  defp redact_header_urls(headers) do
+    Enum.map(headers, fn {name, value} ->
+      if is_binary(value) and String.contains?(value, ["=", "@"]),
+        do: {name, URLRedactor.redact_text(value)},
+        else: {name, value}
+    end)
   end
 
   defp maybe_store_body(body, _direction) when is_nil(body), do: nil
@@ -673,9 +679,11 @@ defmodule Monitorex.EventHandler do
   # Errors can quote the URL of the request
   defp error_text(reason), do: reason |> inspect() |> URLRedactor.redact_text()
 
-  # Converts a URI struct or string URL to a string
-  defp url_to_string(%URI{} = uri), do: URI.to_string(uri)
-  defp url_to_string(url) when is_binary(url), do: url
+  # Converts a URI struct or string URL to a string without credentials. They are
+  # removed first, because the host and the path of the event come from it: without
+  # a scheme, "user:password@host" is parsed as a path.
+  defp url_to_string(%URI{} = uri), do: uri |> URI.to_string() |> URLRedactor.redact()
+  defp url_to_string(url) when is_binary(url), do: URLRedactor.redact(url)
 
   defp accepts_path?(_path, nil), do: true
 

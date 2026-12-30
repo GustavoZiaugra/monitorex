@@ -18,10 +18,16 @@
   with both storage backends, also for rows that are already in a SQLite
   database.
 - User names and passwords in outbound URLs are no longer stored, neither in the
-  URL of an event nor in its error message.
+  URL of an event nor in its host, path, or error message. This includes URLs
+  without a scheme. Passwords must be percent-encoded, as in any URL: the rest of a
+  password after a raw `/`, `?` or `#` cannot be told from a path.
+- URLs in the stored request and response headers, such as `location` and
+  `referer`, are redacted in the same way, for inbound requests too.
 - Names in `:sensitive_query_params` now match in any case, so `API_KEY` is
-  redacted like `api_key`. Sensitive parameters are also redacted in error
-  messages.
+  redacted like `api_key`. Sensitive parameters are also redacted in the fragment
+  of a URL and in error messages.
+- Links to a host or route page with invalid UTF-8 in the path open that page. The
+  LiveView crashed and reconnected again and again.
 - The `mount_prefix` of dashboard links can no longer be set by a URL parameter.
 
 ### Fixed

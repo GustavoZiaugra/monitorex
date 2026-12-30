@@ -1663,6 +1663,84 @@ defmodule Monitorex.EventHandlerTest do
     end
   end
 
+  describe "credentials in URLs of headers" do
+    @location "http://user:s3cret@api.example.com/next?token=t0ken&page=1"
+    @redacted "http://api.example.com/next?token=[REDACTED]&page=1"
+
+    test "are not stored for outbound requests" do
+      headers = [{"location", @location}, {"content-type", "text/plain; charset=utf-8"}]
+      measurements = %{duration: 1_000}
+      tesla = %{url: "http://api.example.com/a", method: :get, status: 302, headers: headers}
+
+      request = %{
+        method: "GET",
+        scheme: :http,
+        host: "api.example.com",
+        port: 80,
+        path: "/a",
+        query: nil,
+        headers: [{"referer", @location}],
+        body: nil
+      }
+
+      events = [
+        EventHandler.handle_tesla_event(
+          [:tesla, :request, :stop],
+          measurements,
+          %{env: tesla},
+          []
+        ),
+        EventHandler.handle_finch_event(
+          [:finch, :request, :stop],
+          measurements,
+          %{request: request, result: {:ok, %{status: 302, headers: headers, body: ""}}},
+          []
+        ),
+        EventHandler.handle_req_event(
+          [:req, :request, :pipeline, :stop],
+          measurements,
+          %{
+            url: URI.parse("http://api.example.com/a"),
+            method: :get,
+            status: 302,
+            resp_headers: %{"location" => [@location]}
+          },
+          []
+        )
+      ]
+
+      for event <- events do
+        assert {"location", @redacted} in event.response_headers
+        refute inspect(event) =~ "s3cret"
+        refute inspect(event) =~ "t0ken"
+      end
+
+      assert {"content-type", "text/plain; charset=utf-8"} in hd(events).response_headers
+    end
+
+    test "are not stored for inbound requests" do
+      conn =
+        %Plug.Conn{
+          method: "GET",
+          request_path: "/reset",
+          status: 302,
+          req_headers: [{"referer", @location}],
+          resp_headers: [{"location", "/reset?token=t0ken"}]
+        }
+
+      event =
+        EventHandler.handle_phoenix_event(
+          [:phoenix, :router_dispatch, :stop],
+          %{duration: 1_000},
+          %{conn: conn},
+          []
+        )
+
+      assert {"referer", @redacted} in event.request_headers
+      assert {"location", "/reset?token=[REDACTED]"} in event.response_headers
+    end
+  end
+
   describe "credentials in outbound URLs" do
     @url "http://user:s3cret@api.example.com/v1/items?API_KEY=abcdef"
 
@@ -1693,6 +1771,36 @@ defmodule Monitorex.EventHandlerTest do
         )
 
       refute inspect(event) =~ "s3cret"
+    end
+
+    test "are not stored when the scheme was forgotten" do
+      # The client refuses this URL, and the event would hold the password as a path
+      url = "user:s3cret@api.example.com/v1/items"
+      reason = %ArgumentError{message: "invalid scheme \"user\" for url: #{url}"}
+      measurements = %{duration: 1_000}
+
+      events = [
+        EventHandler.handle_tesla_event(
+          [:tesla, :request, :exception],
+          measurements,
+          %{env: %{url: url, method: :get, headers: []}, reason: reason},
+          []
+        ),
+        EventHandler.handle_tesla_event(
+          [:tesla, :request, :stop],
+          measurements,
+          %{url: url, method: :get, status: nil},
+          []
+        ),
+        EventHandler.handle_req_event(
+          [:req, :request, :pipeline, :error],
+          measurements,
+          %{url: URI.parse(url), method: :get, error: reason},
+          []
+        )
+      ]
+
+      for event <- events, do: refute(inspect(event) =~ "s3cret")
     end
 
     test "are not stored with an error" do

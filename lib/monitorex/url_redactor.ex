@@ -4,16 +4,28 @@ defmodule Monitorex.URLRedactor do
   and passwords in stored/displayed outbound URLs.
 
   Before a URL is written to storage, the values of sensitive query parameters
-  are replaced with `[REDACTED]` and the user info (`user:password@`) is removed.
-  Parameter names match in any case.
+  are replaced with `[REDACTED]`, also in the fragment, and the user info
+  (`user:password@`) is removed. Parameter names match in any case.
   """
 
   @default_sensitive ~w(key token api_key apikey secret password auth access_token refresh_token)
 
   # The authority of a URL ends at the first "/", "?" or "#", and its user info at
-  # the last "@" before that.
-  @user_info ~r{^([a-z][a-z0-9+.\-]*:)?//[^/?#]*@}i
-  @user_info_in_text ~r{\b([a-z][a-z0-9+.\-]*://)[^/?#\s"]*@}i
+  # the last "@" before that. The scheme may have been forgotten.
+  @user_info ~r{^((?:[a-z][a-z0-9+.\-]*:)?//)?[^/?#]*@}i
+
+  # In a text, which may be the result of `inspect/1`: quotes end a URL unless they
+  # are escaped. Clients choose the text of headers, so no pattern may scan the same
+  # part again from every position.
+  @user_info_in_text [
+    ~r'\b([a-z][a-z0-9+.\-]{0,30}://)(?:\\.|[^/?#\s"\\])*@'i,
+    # The fields of a `URI`
+    ~r{(\bauthority: \\*")[^"\\]*@},
+    ~r{(\buserinfo: \\*")[^"\\]*},
+    # "user:password@host" without a scheme
+    ~r{(?<![^\s"])(?<!\\")()[^\s/?#"\\:]+:(?:\\.|[^\s/?#"\\])+@}
+  ]
+  @param_in_text ~r{([?&#"])([^?&#=\s"\\]+)=[^&#\s"\\<>]*}
 
   @doc """
   Redacts the user info and the sensitive query parameters of the given URL.
@@ -47,13 +59,13 @@ defmodule Monitorex.URLRedactor do
   def redact(""), do: ""
 
   def redact(url) when is_binary(url) do
-    url = Regex.replace(@user_info, url, "\\1//")
+    url = @user_info |> Regex.replace(url, "\\1") |> redact_fragment()
     uri = URI.parse(url)
 
     if is_nil(uri.query) or uri.query == "" do
       url
     else
-      sensitive_set = MapSet.new(sensitive_params(), &String.downcase/1)
+      names = sensitive_names()
 
       params =
         uri.query
@@ -62,9 +74,7 @@ defmodule Monitorex.URLRedactor do
 
       redacted =
         Enum.map(params, fn {key, value} ->
-          if MapSet.member?(sensitive_set, String.downcase(key)),
-            do: {key, "[REDACTED]"},
-            else: {key, value}
+          if String.downcase(key) in names, do: {key, "[REDACTED]"}, else: {key, value}
         end)
 
       new_query = URI.encode_query(redacted)
@@ -83,14 +93,38 @@ defmodule Monitorex.URLRedactor do
   """
   @spec redact_text(text :: String.t()) :: String.t()
   def redact_text(text) when is_binary(text) do
-    names = Enum.map_join(sensitive_params(), "|", &Regex.escape/1)
-    params = Regex.compile!("([?&](?:#{names})=)[^&#\\s\"\\\\]*", "i")
-
-    text = Regex.replace(@user_info_in_text, text, "\\1")
-    Regex.replace(params, text, "\\1[REDACTED]")
+    @user_info_in_text
+    |> Enum.reduce(text, &Regex.replace(&1, &2, "\\1"))
+    |> redact_params()
   end
 
-  defp sensitive_params do
-    Application.get_env(:monitorex, :sensitive_query_params, @default_sensitive)
+  defp redact_fragment(url) do
+    case String.split(url, "#", parts: 2) do
+      [base, fragment] -> base <> redact_params("#" <> fragment)
+      [_no_fragment] -> url
+    end
+  end
+
+  defp redact_params(text) do
+    names = sensitive_names()
+
+    Regex.replace(@param_in_text, text, fn param, delimiter, name ->
+      if name |> decode() |> String.downcase() |> Kernel.in(names),
+        do: "#{delimiter}#{name}=[REDACTED]",
+        else: param
+    end)
+  end
+
+  defp decode(name) do
+    URI.decode_www_form(name)
+  rescue
+    # Not percent-encoded correctly
+    ArgumentError -> name
+  end
+
+  defp sensitive_names do
+    :monitorex
+    |> Application.get_env(:sensitive_query_params, @default_sensitive)
+    |> Enum.map(&(&1 |> to_string() |> String.downcase()))
   end
 end
