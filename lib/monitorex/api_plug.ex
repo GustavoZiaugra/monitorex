@@ -16,7 +16,7 @@ defmodule Monitorex.ApiPlug do
   """
 
   import Plug.Conn
-  alias Monitorex.{Api, Health, Storage}
+  alias Monitorex.{Api, Event, Health, Storage}
 
   @doc false
   def init(opts), do: opts
@@ -234,7 +234,7 @@ defmodule Monitorex.ApiPlug do
         0.0
       end
 
-    window_errors = Enum.count(windowed, fn e -> is_integer(e.status) and e.status >= 400 end)
+    window_errors = Enum.count(windowed, &Event.error?/1)
 
     window_error_rate =
       if windowed != [] do

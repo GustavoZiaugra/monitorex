@@ -55,7 +55,7 @@ defmodule Monitorex.Api do
     * `limit` — max results (default: 50, max: 500)
     * `offset` — pagination offset (default: 0)
     * `status` — numeric HTTP status code filter
-    * `status_class` — status class atom (:success, :error, :client_error, :server_error, :redirect)
+    * `status_class` — status class atom (success, redirect, client_error, server_error, default)
     * `host` — host filter (for outbound events)
     * `method` — HTTP method filter
     * `consumer` — consumer filter (for inbound events)
@@ -72,7 +72,7 @@ defmodule Monitorex.Api do
     |> maybe_add(params, "host", :host)
     |> maybe_add(params, "consumer", :consumer)
     |> maybe_add(params, "route", :route)
-    |> maybe_add(params, "status_class", :status_class, &String.to_atom/1)
+    |> maybe_add(params, "status_class", :status_class, &parse_status_class/1)
     |> maybe_add(params, "method", :method)
     |> maybe_add_status(params)
     |> maybe_add_since(params)
@@ -125,6 +125,18 @@ defmodule Monitorex.Api do
   def error_rate(_), do: nil
 
   # ── Private helpers ──
+
+  # A fixed list, because converting query parameters to atoms would let clients
+  # fill the atom table. Unknown values become a class that matches no event.
+  @status_classes %{
+    "success" => :success,
+    "redirect" => :redirect,
+    "client_error" => :client_error,
+    "server_error" => :server_error,
+    "default" => :default
+  }
+
+  defp parse_status_class(value), do: Map.get(@status_classes, value, :unknown)
 
   defp parse_int(nil, default), do: default
   defp parse_int("", default), do: default

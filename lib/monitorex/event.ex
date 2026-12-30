@@ -75,6 +75,28 @@ defmodule Monitorex.Event do
   def classify_status(_), do: :default
 
   @doc """
+  Returns whether the event counts as an error.
+
+  True for HTTP statuses of 400 and above, and for requests that failed without
+  a response (refused connections, timeouts), which have no status.
+
+  ## Examples
+
+      iex> Monitorex.Event.error?(%Monitorex.Event{status: 503})
+      true
+
+      iex> Monitorex.Event.error?(%Monitorex.Event{status: nil, status_class: :server_error})
+      true
+
+      iex> Monitorex.Event.error?(%Monitorex.Event{status: 200, status_class: :success})
+      false
+
+  """
+  @spec error?(struct()) :: boolean()
+  def error?(%__MODULE__{status: status}) when is_integer(status) and status >= 400, do: true
+  def error?(%__MODULE__{status_class: class}), do: class in [:client_error, :server_error]
+
+  @doc """
   Converts a time value from the native time unit to milliseconds as a float.
 
   ## Examples
