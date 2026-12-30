@@ -49,12 +49,7 @@ defmodule Monitorex.Storage.Summary do
   end
 
   @spec consumer(String.t(), map()) :: map()
-  def consumer(consumer, agg) do
-    agg |> counts() |> Map.delete(:avg_latency) |> Map.put(:consumer, consumer)
-  end
-
-  @spec route_consumer(String.t(), map()) :: map()
-  def route_consumer(consumer, agg), do: agg |> counts() |> Map.put(:consumer, consumer)
+  def consumer(consumer, agg), do: agg |> counts() |> Map.put(:consumer, consumer)
 
   @doc """
   Sorts entries by requests, and by name where these are equal.

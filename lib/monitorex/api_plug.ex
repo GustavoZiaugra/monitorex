@@ -6,9 +6,12 @@ defmodule Monitorex.ApiPlug do
 
   Mount inside your router:
 
-      scope "/monitorex/api" do
+      scope "/monitoring/api" do
         forward "/", Monitorex.ApiPlug, []
       end
+
+  If the dashboard is mounted at `/monitoring`, this scope must come before the
+  dashboard scope. Otherwise the pages of the dashboard answer `/monitoring/api/hosts`.
 
   ## Endpoints
 
@@ -16,7 +19,7 @@ defmodule Monitorex.ApiPlug do
   """
 
   import Plug.Conn
-  alias Monitorex.{Api, Event, Health, Storage}
+  alias Monitorex.{Api, Health, Storage}
 
   @doc false
   def init(opts), do: opts
@@ -95,17 +98,15 @@ defmodule Monitorex.ApiPlug do
   end
 
   defp dispatch(conn, ["events" | id_parts]) do
-    id_str = Enum.join(id_parts, "/")
+    case id_parts |> Enum.join("/") |> Api.parse_int(nil) do
+      nil ->
+        Api.json_error(conn, "Invalid event ID. Must be a numeric timestamp.", 400)
 
-    case Integer.parse(id_str) do
-      {timestamp, _} ->
+      timestamp ->
         case Storage.get_event(timestamp) do
           nil -> Api.json_error(conn, "Event not found", 404)
           event -> Api.json_ok(conn, Api.event_to_api(event))
         end
-
-      :error ->
-        Api.json_error(conn, "Invalid event ID. Must be a numeric timestamp.", 400)
     end
   end
 
@@ -126,65 +127,30 @@ defmodule Monitorex.ApiPlug do
   end
 
   defp dispatch_events(conn) do
-    params = conn.params
-    filters = Api.parse_filters(params)
-    direction = Map.get(params, "direction", "outbound")
-    method = Map.get(params, "method")
-    since_us = Keyword.get(filters, :since)
-    status_code = Keyword.get(filters, :status)
+    filters = Api.parse_filters(conn.params)
 
     {events, total_count} =
-      case direction do
+      case Map.get(conn.params, "direction") do
         "inbound" ->
-          raw = Storage.list_recent_inbound(filters)
-          total = Storage.count_recent_inbound(filters)
-          {raw, total}
+          {Storage.list_recent_inbound(filters), Storage.count_recent_inbound(filters)}
 
         _ ->
-          raw = Storage.list_recent_outbound(filters)
-          total = Storage.count_recent_outbound(filters)
-          {raw, total}
+          {Storage.list_recent_outbound(filters), Storage.count_recent_outbound(filters)}
       end
 
-    # Apply post-filters for method, status code, and since
-    filtered =
-      Enum.filter(events, fn e ->
-        filter_method(e, method) and filter_status(e, status_code) and filter_since(e, since_us)
-      end)
-
-    returned_count = length(filtered)
-
-    post_filtered_count =
-      if method || status_code || since_us do
-        # With post-filters, total count is what was returned
-        returned_count
-      else
-        total_count
-      end
-
-    api_data = Enum.map(filtered, &Api.event_to_api/1)
-    headers = Api.pagination_headers(post_filtered_count, filters, returned_count)
+    api_data = Enum.map(events, &Api.event_to_api/1)
+    headers = Api.pagination_headers(total_count, filters, length(events))
 
     Api.json_ok(conn, api_data, headers: headers)
   end
 
   defp dispatch_metrics(conn) do
-    params = conn.params
-    _filters = Api.parse_filters(params)
-    host = Map.get(params, "host")
-    window_secs = parse_int(Map.get(params, "window", "300"), 300)
+    host = Api.parse_filters(conn.params)[:host]
+    window_secs = Api.parse_int(Map.get(conn.params, "window"), 300)
 
     hosts = Storage.list_hosts()
     host_data = build_host_data(hosts, host)
-
-    now_us = System.system_time(:microsecond)
-    window_us = window_secs * 1_000_000
-    cutoff = now_us - window_us
-
-    recent_outbound = Storage.list_recent_outbound(limit: 500)
-    windowed = filter_by_window(recent_outbound, cutoff)
-
-    {rps, window_errors, window_error_rate} = compute_window_stats(windowed, window_secs)
+    window = window_stats(host, window_secs)
 
     data = %{
       hosts_count: length(hosts),
@@ -196,19 +162,24 @@ defmodule Monitorex.ApiPlug do
       p95: host_data[:p95] || 0.0,
       p99: host_data[:p99] || 0.0,
       window_seconds: window_secs,
-      rps: rps,
-      window_error_rate: window_error_rate,
-      window_errors: window_errors,
-      window_requests: length(windowed)
+      window_covered_seconds: window.covered_seconds,
+      rps: window.rps,
+      window_error_rate: window.error_rate,
+      window_errors: window.errors,
+      window_requests: window.requests
     }
 
     Api.json_ok(conn, data)
   end
 
   defp build_host_data(hosts, nil) do
+    requests = Enum.reduce(hosts, 0, fn h, acc -> acc + (h.requests || 0) end)
+    errors = Enum.reduce(hosts, 0, fn h, acc -> acc + (h.errors || 0) end)
+
     %{
-      requests: Enum.reduce(hosts, 0, fn h, acc -> acc + (h.requests || 0) end),
-      errors: Enum.reduce(hosts, 0, fn h, acc -> acc + (h.errors || 0) end),
+      requests: requests,
+      errors: errors,
+      error_rate: if(requests > 0, do: errors / requests),
       avg_latency: compute_aggregate_avg(hosts, :avg_latency, &(&1.requests || 0)),
       p50: compute_aggregate_p(hosts, :p50),
       p95: compute_aggregate_p(hosts, :p95),
@@ -220,64 +191,47 @@ defmodule Monitorex.ApiPlug do
     Enum.find(hosts, %{}, &(&1.host == host))
   end
 
-  defp filter_by_window(recent_outbound, cutoff) do
-    Enum.filter(recent_outbound, fn %{timestamp: ts} ->
-      is_integer(ts) and ts >= cutoff
-    end)
+  defp window_stats(host, window_secs) do
+    now = System.system_time(:microsecond)
+    cutoff = now - window_secs * 1_000_000
+    filters = if host, do: [since: cutoff, host: host], else: [since: cutoff]
+
+    requests = Storage.count_recent_outbound(filters)
+
+    # The classes for which Event.error?/1 is true
+    errors =
+      Storage.count_recent_outbound([status_class: :client_error] ++ filters) +
+        Storage.count_recent_outbound([status_class: :server_error] ++ filters)
+
+    covered_seconds = covered_seconds(window_secs, now, cutoff)
+
+    %{
+      requests: requests,
+      errors: errors,
+      error_rate: if(requests > 0, do: Float.round(errors / requests * 100, 2), else: 0.0),
+      covered_seconds: covered_seconds,
+      rps: if(covered_seconds > 0, do: Float.round(requests / covered_seconds, 2), else: 0.0)
+    }
   end
 
-  defp compute_window_stats(windowed, window_secs) do
-    rps =
-      if window_secs > 0 and windowed != [] do
-        Float.round(length(windowed) / window_secs, 2)
-      else
-        0.0
-      end
+  # ETS holds the last `:max_recent` events of all hosts. With much traffic these
+  # do not go back to the start of the window, and dividing by the whole window
+  # would give a rate that is far too low.
+  defp covered_seconds(window_secs, now, cutoff) do
+    max_recent = Application.get_env(:monitorex, :max_recent, 500)
+    stored = Storage.count_recent_outbound()
 
-    window_errors = Enum.count(windowed, &Event.error?/1)
-
-    window_error_rate =
-      if windowed != [] do
-        Float.round(window_errors / length(windowed) * 100, 2)
-      else
-        0.0
-      end
-
-    {rps, window_errors, window_error_rate}
-  end
-
-  # ── Filter helpers ──
-
-  defp filter_method(_event, nil), do: true
-
-  defp filter_method(%{method: m}, filter) when is_binary(m) do
-    String.upcase(m) == String.upcase(filter)
-  end
-
-  defp filter_method(_, _), do: false
-
-  defp filter_status(_event, nil), do: true
-  defp filter_status(%{status: s}, code) when is_integer(s), do: s == code
-  defp filter_status(_, _), do: false
-
-  defp filter_since(_event, nil), do: true
-  defp filter_since(%{timestamp: ts}, cutoff) when is_integer(ts), do: ts >= cutoff
-  defp filter_since(_, _), do: false
-
-  # ── Private helpers ──
-
-  defp parse_int(nil, default), do: default
-  defp parse_int("", default), do: default
-
-  defp parse_int(str, _default) when is_binary(str) do
-    case Integer.parse(str) do
-      {n, _} -> n
-      :error -> 0
+    with Storage.ETS <- Application.get_env(:monitorex, :storage_backend, Storage.ETS),
+         true <- stored > 0 and stored >= max_recent,
+         [%{timestamp: oldest}] when is_integer(oldest) and oldest > cutoff <-
+           Storage.list_recent_outbound(limit: 1, offset: stored - 1) do
+      max(1, ceil((now - oldest) / 1_000_000))
+    else
+      _covers_the_window -> window_secs
     end
   end
 
-  defp parse_int(n, _default) when is_integer(n), do: n
-  defp parse_int(_, default), do: default
+  # ── Private helpers ──
 
   defp compute_aggregate_avg(items, key, weight_fn) do
     total_weight = Enum.sum(Enum.map(items, weight_fn))

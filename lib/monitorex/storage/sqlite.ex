@@ -45,6 +45,10 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
 
     @default_limit 50
 
+    @common_filters [:status_class, :status, :method, :since]
+    @outbound_filters [:host | @common_filters]
+    @inbound_filters [:consumer, :route | @common_filters]
+
     # Each process has its own connection, because a transaction belongs to one
     @connection :monitorex_sqlite_conn
     @locked :monitorex_sqlite_locked
@@ -84,7 +88,7 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
       response_headers: "TEXT"
     ]
 
-    @new_aggregate_columns [host: "TEXT", path: "TEXT", samples: "BLOB"]
+    @new_aggregate_columns [host: "TEXT", path: "TEXT", client: "TEXT", samples: "BLOB"]
 
     @all_event_columns Keyword.keys(@event_columns ++ @new_event_columns)
     @select_events "SELECT #{Enum.join(@all_event_columns, ", ")} FROM events"
@@ -94,8 +98,8 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
 
     @upsert_aggregate """
     INSERT INTO aggregates
-      (key, type, requests, errors, total_duration, last_seen, host, path, samples)
-    VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8)
+      (key, type, requests, errors, total_duration, last_seen, host, path, samples, client)
+    VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
     ON CONFLICT(key) DO UPDATE SET
       requests = requests + 1,
       errors = errors + ?3,
@@ -103,6 +107,7 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
       last_seen = ?5,
       host = ?6,
       path = ?7,
+      client = COALESCE(?9, client),
       samples = substr(CAST(COALESCE(samples, x'') || COALESCE(?8, x'') AS BLOB),
                        -#{Summary.max_samples() * @sample_bytes});
     """
@@ -360,7 +365,8 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
         System.system_time(:microsecond),
         columns[:host],
         columns[:path],
-        if(columns[:sample] && event.duration_ms, do: {:blob, <<event.duration_ms::float-64>>})
+        if(columns[:sample] && event.duration_ms, do: {:blob, <<event.duration_ms::float-64>>}),
+        atom_to_text(event.source)
       ])
     end
 
@@ -415,7 +421,7 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
 
     @impl true
     def list_recent_outbound(opts \\ []),
-      do: list_recent("outbound", opts, [:status_class, :host])
+      do: list_recent("outbound", opts, @outbound_filters)
 
     @impl true
     def list_routes do
@@ -435,7 +441,7 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
 
     @impl true
     def list_recent_inbound(opts \\ []),
-      do: list_recent("inbound", opts, [:status_class, :consumer, :route])
+      do: list_recent("inbound", opts, @inbound_filters)
 
     @impl true
     def list_consumers_for_route(route_key) do
@@ -452,7 +458,7 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
        GROUP BY consumer;"
       |> read(params)
       |> Enum.map(fn [consumer, requests, errors, total_duration, last_seen] ->
-        Summary.route_consumer(Event.valid_utf8(consumer), %{
+        Summary.consumer(Event.valid_utf8(consumer), %{
           requests: requests,
           errors: errors,
           total_duration: total_duration,
@@ -472,11 +478,11 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
 
     @impl true
     def count_recent_outbound(opts \\ []),
-      do: count_recent("outbound", opts, [:status_class, :host])
+      do: count_recent("outbound", opts, @outbound_filters)
 
     @impl true
     def count_recent_inbound(opts \\ []),
-      do: count_recent("inbound", opts, [:status_class, :consumer, :route])
+      do: count_recent("inbound", opts, @inbound_filters)
 
     @impl true
     def list_slow_outbound(opts \\ []), do: list_slow("outbound", opts)
@@ -492,10 +498,20 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
       # ";" is the character after ":"
       upper_bound = binary_part(prefix, 0, byte_size(prefix) - 1) <> ";"
 
-      "SELECT key, requests, errors, total_duration, last_seen, host, path, samples
+      "SELECT key, requests, errors, total_duration, last_seen, host, path, client, samples
        FROM aggregates WHERE key >= ?1 AND key < ?2;"
       |> read([prefix, upper_bound])
-      |> Enum.map(fn [key, requests, errors, total_duration, last_seen, host, path, samples] ->
+      |> Enum.map(fn [
+                       key,
+                       requests,
+                       errors,
+                       total_duration,
+                       last_seen,
+                       host,
+                       path,
+                       client,
+                       samples
+                     ] ->
         name = binary_part(key, byte_size(prefix), byte_size(key) - byte_size(prefix))
 
         {Event.valid_utf8(name),
@@ -506,6 +522,7 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
            last_seen: last_seen,
            host: host,
            path: path,
+           client: safe_atom(client),
            samples: for(<<sample::float-64 <- samples || "">>, do: sample)
          }}
       end)
@@ -544,15 +561,19 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
     defp build_where(direction, opts) do
       {clauses, params} =
         [
-          {"direction", direction},
-          {"status_class", opts[:status_class] && to_string(opts[:status_class])},
-          {"host", opts[:host]},
-          {"consumer", opts[:consumer]}
+          {"direction =", direction},
+          {"status_class =", opts[:status_class] && to_string(opts[:status_class])},
+          {"status =", opts[:status]},
+          # Older versions stored methods as they came
+          {"UPPER(method) =", opts[:method] && Event.normalize_method(opts[:method])},
+          {"timestamp >=", opts[:since]},
+          {"host =", opts[:host]},
+          {"consumer =", opts[:consumer]}
           | route_conditions(opts[:route])
         ]
-        |> Enum.reject(fn {_column, value} -> is_nil(value) end)
+        |> Enum.reject(fn {_condition, value} -> is_nil(value) end)
         |> Enum.with_index(1)
-        |> Enum.map(fn {{column, value}, index} -> {"#{column} = ?#{index}", value} end)
+        |> Enum.map(fn {{condition, value}, index} -> {"#{condition} ?#{index}", value} end)
         |> Enum.unzip()
 
       {Enum.join(clauses, " AND "), params}
@@ -562,9 +583,9 @@ if Code.ensure_loaded?(Exqlite.Sqlite3) do
 
     defp route_conditions(route) do
       case String.split(route, ":", parts: 2) do
-        [method, path] -> [{"COALESCE(method, '')", method}, {"COALESCE(path, '')", path}]
+        [method, path] -> [{"COALESCE(method, '') =", method}, {"COALESCE(path, '') =", path}]
         # Not a "METHOD:/path" key, so no route can match
-        [other] -> [{"method", other}, {"path", ""}]
+        [other] -> [{"method =", other}, {"path =", ""}]
       end
     end
 

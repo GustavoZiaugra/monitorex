@@ -14,6 +14,13 @@ defmodule Monitorex.Storage.Backend do
 
       config :monitorex, :storage_backend, Monitorex.Storage.SQLite
       config :monitorex, :sqlite_path, "/var/lib/monitorex/data.db"
+
+  ## Filters
+
+  The functions that list or count recent events receive the filters that
+  `Monitorex.Storage.list_recent_outbound/1` and
+  `Monitorex.Storage.list_recent_inbound/1` describe. A backend must apply all of
+  them, and before `:offset` and `:limit`.
   """
 
   alias Monitorex.Event
