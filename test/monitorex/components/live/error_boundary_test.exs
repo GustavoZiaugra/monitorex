@@ -50,4 +50,22 @@ defmodule Monitorex.Components.Live.ErrorBoundaryTest do
 
     assert is_struct(rendered, Phoenix.LiveView.Rendered)
   end
+
+  test "shows the escaped error and a retry button targeting the component" do
+    html =
+      %{
+        __changed__: nil,
+        error: "<boom>",
+        component_id: "x",
+        myself: %Phoenix.LiveComponent.CID{cid: 7},
+        inner_block: []
+      }
+      |> ErrorBoundary.render()
+      |> Phoenix.LiveViewTest.rendered_to_string()
+
+    assert html =~ "Something went wrong"
+    assert html =~ "&lt;boom&gt;"
+    assert html =~ ~s(phx-click="retry")
+    assert html =~ ~s(phx-target="7")
+  end
 end
