@@ -56,6 +56,7 @@ defmodule Monitorex.Alerts do
   alias Monitorex.Notifiers.Discord
   alias Monitorex.Notifiers.Email
   alias Monitorex.Notifiers.Slack
+  alias Monitorex.Storage
 
   # ── Public API ──
 
@@ -82,7 +83,7 @@ defmodule Monitorex.Alerts do
   end
 
   @doc """
-  Evaluate all configured alerts against current ETS data.
+  Evaluate all configured alerts against the data of the storage backend.
 
   Returns a list of triggered alert maps (or empty list).
   Only fires alerts that haven't fired within their `min_interval_seconds`.
@@ -91,10 +92,11 @@ defmodule Monitorex.Alerts do
   def evaluate do
     rules = Application.get_env(:monitorex, :alerts, [])
     now = System.system_time(:second)
+    hosts = if rules == [], do: [], else: Storage.list_hosts()
 
     rules
     |> Enum.flat_map(fn alert_cfg ->
-      evaluate_alert(alert_cfg, now)
+      evaluate_alert(alert_cfg, hosts, now)
     end)
     |> Enum.filter(&debounce?/1)
     |> tap(&record_and_fire/1)
@@ -129,54 +131,41 @@ defmodule Monitorex.Alerts do
 
   # ── Evaluation ──
 
-  defp evaluate_alert(%{metric: :host_down} = cfg, now) do
-    with_table(:monitorex_outbound_hosts, fn ->
-      :ets.foldl(
-        fn {host, agg}, acc ->
-          last_seen_sec = div(agg.last_seen, System.convert_time_unit(1, :second, :native))
-          elapsed = now - last_seen_sec
+  defp evaluate_alert(%{metric: :host_down} = cfg, hosts, now) do
+    Enum.flat_map(hosts, fn %{host: host} = agg ->
+      last_seen_sec = div(agg.last_seen, System.convert_time_unit(1, :second, :native))
+      elapsed = now - last_seen_sec
 
-          if elapsed > cfg.window_seconds do
-            [build_alert(cfg, host, elapsed, :host_down, "no events for #{elapsed}s") | acc]
-          else
-            acc
-          end
-        end,
-        [],
-        :monitorex_outbound_hosts
-      )
-    end) || []
+      if elapsed > cfg.window_seconds do
+        [build_alert(cfg, host, elapsed, :host_down, "no events for #{elapsed}s")]
+      else
+        []
+      end
+    end)
   end
 
-  defp evaluate_alert(%{metric: metric} = cfg, _now)
+  defp evaluate_alert(%{metric: metric} = cfg, hosts, _now)
        when metric in [:error_rate, :avg_latency_ms, :p99_latency_ms, :requests_per_min] do
-    with_table(:monitorex_outbound_hosts, fn ->
-      :ets.foldl(
-        fn {host, agg}, acc ->
-          value = extract_metric(agg, metric)
+    Enum.flat_map(hosts, fn %{host: host} = agg ->
+      value = extract_metric(agg, metric)
 
-          if value != nil and compare(value, cfg.op, cfg.threshold) do
-            [
-              build_alert(
-                cfg,
-                host,
-                value,
-                metric,
-                "#{metric}=#{format_value(value)} exceeds #{cfg.op} #{format_value(cfg.threshold)}"
-              )
-              | acc
-            ]
-          else
-            acc
-          end
-        end,
-        [],
-        :monitorex_outbound_hosts
-      )
-    end) || []
+      if value != nil and compare(value, cfg.op, cfg.threshold) do
+        [
+          build_alert(
+            cfg,
+            host,
+            value,
+            metric,
+            "#{metric}=#{format_value(value)} exceeds #{cfg.op} #{format_value(cfg.threshold)}"
+          )
+        ]
+      else
+        []
+      end
+    end)
   end
 
-  defp evaluate_alert(_cfg, _now), do: []
+  defp evaluate_alert(_cfg, _hosts, _now), do: []
 
   defp extract_metric(agg, :error_rate) do
     if agg.requests > 0, do: agg.errors / agg.requests, else: nil
@@ -186,7 +175,8 @@ defmodule Monitorex.Alerts do
     if agg.requests > 0, do: agg.total_duration / agg.requests, else: nil
   end
 
-  defp extract_metric(agg, :p99_latency_ms), do: agg[:p99]
+  # The p99 of a few requests is only the slowest of them
+  defp extract_metric(agg, :p99_latency_ms), do: if(agg.requests >= 10, do: agg[:p99])
 
   defp extract_metric(agg, :requests_per_min), do: agg.requests
 
@@ -312,13 +302,6 @@ defmodule Monitorex.Alerts do
     case :ets.info(table) do
       :undefined -> :ets.new(table, [:public, :named_table, :set])
       _ -> table
-    end
-  end
-
-  defp with_table(name, fun) do
-    case :ets.info(name) do
-      :undefined -> nil
-      _ -> fun.()
     end
   end
 

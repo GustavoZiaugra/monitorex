@@ -12,6 +12,8 @@ defmodule Monitorex.Health do
       %{status: :healthy, uptime: ..., ets_table_sizes: %{}, ...}
   """
 
+  alias Monitorex.Storage
+
   @tables ~w(monitorex_outbound_hosts monitorex_outbound_endpoints
              monitorex_outbound_recent monitorex_outbound_duration_samples
              monitorex_inbound_routes monitorex_inbound_consumers
@@ -23,32 +25,13 @@ defmodule Monitorex.Health do
   Returns a map of Collector health statistics.
 
   The `:status` field is one of `:healthy`, `:degraded`, or `:unhealthy`.
+  `:stored_events` counts the events of the configured storage backend. The ETS
+  tables stay empty with any other backend than `Monitorex.Storage.ETS`.
   """
   def check do
-    collector_alive = Process.whereis(Monitorex.Collector) != nil
-
-    {msg_queue, uptime} =
-      if collector_alive do
-        pid = Process.whereis(Monitorex.Collector)
-        info = Process.info(pid, [:message_queue_len, :dictionary])
-        msg_q = Keyword.get(info || [], :message_queue_len, 0)
-        _dict = Keyword.get(info || [], :dictionary, [])
-        # Find start time from collector state or use 0
-        start_time =
-          try do
-            state = :sys.get_state(pid)
-            Map.get(state, :start_time, 0)
-          rescue
-            _ -> 0
-          end
-
-        elapsed =
-          if start_time > 0, do: div(System.monotonic_time() - start_time, 1_000_000_000), else: 0
-
-        {msg_q, elapsed}
-      else
-        {0, 0}
-      end
+    collector = Process.whereis(Monitorex.Collector)
+    {msg_queue, uptime} = collector_figures(collector)
+    collector_alive = collector != nil
 
     ets_sizes = ets_table_sizes()
     status = compute_status(collector_alive, msg_queue, ets_sizes)
@@ -60,8 +43,27 @@ defmodule Monitorex.Health do
       uptime_seconds: uptime,
       ets_table_sizes: ets_sizes,
       total_ets_memory_words: total_ets_memory(ets_sizes),
+      storage_backend: inspect(Storage.backend()),
+      stored_events: %{
+        outbound: Storage.count_recent_outbound(),
+        inbound: Storage.count_recent_inbound()
+      },
       checked_at: System.system_time(:second)
     }
+  end
+
+  # This must not send a message to the Collector, which would time out exactly when
+  # its queue is long.
+  defp collector_figures(collector) do
+    case collector && Process.info(collector, [:message_queue_len, :dictionary]) do
+      nil ->
+        {0, 0}
+
+      [message_queue_len: length, dictionary: dictionary] ->
+        now = System.monotonic_time()
+        started_at = Keyword.get(dictionary, :monitorex_started_at, now)
+        {length, System.convert_time_unit(now - started_at, :native, :second)}
+    end
   end
 
   @doc false
