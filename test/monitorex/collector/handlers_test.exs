@@ -1,6 +1,8 @@
 defmodule Monitorex.Collector.HandlersTest do
   use ExUnit.Case, async: false
 
+  import Monitorex.LiveComponentFixtures, only: [reset_ets_tables: 0]
+
   alias Monitorex.Collector
   alias Monitorex.Collector.Handlers
   alias Monitorex.Storage
@@ -20,20 +22,6 @@ defmodule Monitorex.Collector.HandlersTest do
     end)
   end
 
-  @tables [
-    :monitorex_outbound_hosts,
-    :monitorex_outbound_endpoints,
-    :monitorex_outbound_recent,
-    :monitorex_outbound_duration_samples,
-    :monitorex_inbound_routes,
-    :monitorex_inbound_consumers,
-    :monitorex_inbound_recent,
-    :monitorex_inbound_duration_samples,
-    :monitorex_slow_outbound,
-    :monitorex_slow_inbound,
-    :monitorex_dedup
-  ]
-
   setup do
     # Ensure a Collector is running to process handle_event casts.
     pid =
@@ -46,38 +34,11 @@ defmodule Monitorex.Collector.HandlersTest do
           pid
       end
 
-    # Ensure all required tables exist and are empty between tests.
-    ensure_table(:monitorex_outbound_hosts, :set)
-    ensure_table(:monitorex_outbound_endpoints, :set)
-    ensure_table(:monitorex_outbound_recent, :ordered_set)
-    ensure_table(:monitorex_outbound_duration_samples, :bag)
-    ensure_table(:monitorex_inbound_routes, :set)
-    ensure_table(:monitorex_inbound_consumers, :set)
-    ensure_table(:monitorex_inbound_recent, :ordered_set)
-    ensure_table(:monitorex_inbound_duration_samples, :bag)
-    ensure_table(:monitorex_slow_outbound, :ordered_set)
-    ensure_table(:monitorex_slow_inbound, :ordered_set)
-    ensure_table(:monitorex_dedup, :set)
-
-    Enum.each(@tables, fn table ->
-      try do
-        :ets.delete_all_objects(table)
-      rescue
-        _ -> :ok
-      end
-    end)
+    # Recreate the tables instead of reusing them. An earlier test may still own
+    # them, and they vanish when its process finishes exiting.
+    reset_ets_tables()
 
     {:ok, collector: pid}
-  end
-
-  defp ensure_table(name, type) do
-    case :ets.info(name) do
-      :undefined ->
-        :ets.new(name, [:public, :named_table, type, read_concurrency: true])
-
-      _ ->
-        :ok
-    end
   end
 
   describe "tesla/4" do
