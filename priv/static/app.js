@@ -77,7 +77,7 @@
         payload: this.payload(),
         ref: this.ref,
         join_ref: this.channel.joinRef()
-      });
+      }, this.channel);
     }
     /**
      *
@@ -130,6 +130,7 @@
       if (this.timeoutTimer) {
         this.cancelTimeout();
       }
+      this.cancelRefEvent();
       this.ref = this.channel.socket.makeRef();
       this.refEvent = this.channel.replyEventName(this.ref);
       this.channel.on(this.refEvent, (payload) => {
@@ -279,7 +280,7 @@
      * Subscribes on channel events
      *
      * Subscription returns a ref counter, which can be used later to
-     * unsubscribe the exact event listener
+     * unsubscribe the exact event listener.
      *
      * @example
      * const ref1 = channel.on("event", do_stuff)
@@ -329,7 +330,7 @@
     /**
      * Sends a message `event` to phoenix with the payload `payload`.
      * Phoenix receives this in the `handle_in(event, payload, socket)`
-     * function. if phoenix replies or it times out (default 10000ms),
+     * function. If Phoenix replies or it times out (default 10000ms),
      * then optionally the reply can be received.
      *
      * @example
@@ -361,9 +362,9 @@
     /** Leaves the channel
      *
      * Unsubscribes from server events, and
-     * instructs channel to terminate on server
+     * instructs channel to terminate on server.
      *
-     * Triggers onClose() hooks
+     * Triggers onClose() hooks.
      *
      * To receive leave acknowledgements, use the `receive`
      * hook to bind to the server ack, ie:
@@ -396,7 +397,7 @@
      * Receives all events for specialized message handling
      * before dispatching to the channel callbacks.
      *
-     * Must return the payload, modified or unmodified
+     * Must return the payload, modified or unmodified.
      * @param {string} event
      * @param {Object} payload
      * @param {integer} ref
@@ -508,12 +509,21 @@
         body
       };
       let controller = null;
+      let timeoutId = null;
       if (timeout) {
         controller = new AbortController();
-        const _timeoutId = setTimeout(() => controller.abort(), timeout);
+        timeoutId = setTimeout(() => controller.abort(), timeout);
         options.signal = controller.signal;
       }
-      global.fetch(endPoint, options).then((response) => response.text()).then((data) => this.parseJSON(data)).then((data) => callback && callback(data)).catch((err) => {
+      global.fetch(endPoint, options).then((response) => response.text()).then((data) => this.parseJSON(data)).then((data) => {
+        if (timeoutId) {
+          clearTimeout(timeoutId);
+        }
+        callback && callback(data);
+      }).catch((err) => {
+        if (timeoutId) {
+          clearTimeout(timeoutId);
+        }
         if (err.name === "AbortError" && ontimeout) {
           ontimeout();
         } else {
@@ -600,6 +610,15 @@
     }
     return btoa(binary);
   };
+  var base64ToArrayBuffer = (base64) => {
+    let binary = atob(base64);
+    let bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes.buffer;
+  };
+  var decodeMessage = (msg) => typeof msg === "string" ? msg : base64ToArrayBuffer(msg.binary);
   var LongPoll = class {
     constructor(endPoint, protocols) {
       if (protocols && protocols.length === 2 && protocols[1].startsWith(AUTH_TOKEN_PREFIX)) {
@@ -609,6 +628,7 @@
       this.token = null;
       this.skipHeartbeat = true;
       this.reqs = /* @__PURE__ */ new Set();
+      this.messageTimers = /* @__PURE__ */ new Set();
       this.awaitingBatchAck = false;
       this.currentBatch = null;
       this.currentBatchTimer = null;
@@ -631,18 +651,26 @@
     endpointURL() {
       return Ajax.appendParams(this.pollEndpoint, { token: this.token });
     }
-    closeAndRetry(code, reason, wasClean) {
-      this.close(code, reason, wasClean);
-      this.readyState = SOCKET_STATES.connecting;
+    closeAndRetry(error, code, reason, wasClean) {
+      if (!this.isActive()) {
+        return;
+      }
+      this.stop(SOCKET_STATES.connecting);
+      this.onerror(error);
+      if (this.isActive()) {
+        this.emitClose(code, reason, wasClean);
+      }
     }
     ontimeout() {
-      this.onerror("timeout");
-      this.closeAndRetry(1005, "timeout", false);
+      this.closeAndRetry("timeout", 1005, "timeout", false);
     }
     isActive() {
       return this.readyState === SOCKET_STATES.open || this.readyState === SOCKET_STATES.connecting;
     }
     poll() {
+      if (!this.isActive()) {
+        return;
+      }
       const headers = { "Accept": "application/json" };
       if (this.authToken) {
         headers["X-Phoenix-AuthToken"] = this.authToken;
@@ -651,8 +679,7 @@
         if (resp) {
           var { status, token, messages } = resp;
           if (status === 410 && this.token !== null) {
-            this.onerror(410);
-            this.closeAndRetry(3410, "session_gone", false);
+            this.closeAndRetry(410, 3410, "session_gone", false);
             return;
           }
           this.token = token;
@@ -662,7 +689,11 @@
         switch (status) {
           case 200:
             messages.forEach((msg) => {
-              setTimeout(() => this.onmessage({ data: msg }), 0);
+              const timer = setTimeout(() => {
+                this.messageTimers.delete(timer);
+                this.onmessage({ data: decodeMessage(msg) });
+              }, 0);
+              this.messageTimers.add(timer);
             });
             this.poll();
             break;
@@ -680,8 +711,7 @@
             break;
           case 0:
           case 500:
-            this.onerror(500);
-            this.closeAndRetry(1011, "internal server error", 500);
+            this.closeAndRetry(500, 1011, "internal server error", false);
             break;
           default:
             throw new Error(`unhandled poll status ${status}`);
@@ -711,11 +741,9 @@
       this.awaitingBatchAck = true;
       const next = offset + MAX_LONGPOLL_BATCH_SIZE;
       const batch = messages.slice(offset, next);
-      this.ajax("POST", { "Content-Type": "application/x-ndjson" }, batch.join("\n"), () => this.onerror("timeout"), (resp) => {
+      this.ajax("POST", { "Content-Type": "application/x-ndjson" }, batch.join("\n"), () => this.ontimeout(), (resp) => {
         if (!resp || resp.status !== 200) {
-          this.awaitingBatchAck = false;
-          this.onerror(resp && resp.status);
-          this.closeAndRetry(1011, "internal server error", false);
+          this.closeAndRetry(resp && resp.status, 1011, "internal server error", false);
         } else if (next < messages.length) {
           this.batchSend(messages, next);
         } else if (this.batchBuffer.length > 0) {
@@ -727,14 +755,35 @@
       });
     }
     close(code, reason, wasClean) {
-      for (let req of this.reqs) {
-        req.abort();
+      this.stop(SOCKET_STATES.closed);
+      this.emitClose(code, reason, wasClean);
+    }
+    /**
+     * Cancels the pending requests, queued messages and outgoing batches.
+     */
+    stop(readyState) {
+      this.readyState = readyState;
+      const reqs = this.reqs;
+      this.reqs = /* @__PURE__ */ new Set();
+      for (let { req } of reqs) {
+        req && req.abort();
       }
-      this.readyState = SOCKET_STATES.closed;
-      let opts = Object.assign({ code: 1e3, reason: void 0, wasClean: true }, { code, reason, wasClean });
+      for (let timer of this.messageTimers) {
+        clearTimeout(timer);
+      }
+      this.messageTimers.clear();
       this.batchBuffer = [];
+      this.awaitingBatchAck = false;
       clearTimeout(this.currentBatchTimer);
       this.currentBatchTimer = null;
+      this.currentBatch = null;
+    }
+    /**
+     * Emits the close event. Like a WebSocket closed without a code, it reports 1005 (no status)
+     * unless one is given, as 1000 would look like the server closing the connection normally.
+     */
+    emitClose(code = 1005, reason, wasClean = true) {
+      let opts = { code, reason, wasClean };
       if (typeof CloseEvent !== "undefined") {
         this.onclose(new CloseEvent("close", opts));
       } else {
@@ -742,18 +791,18 @@
       }
     }
     ajax(method, headers, body, onCallerTimeout, callback) {
-      let req;
+      const request = { req: null };
+      this.reqs.add(request);
       let ontimeout = () => {
-        this.reqs.delete(req);
-        onCallerTimeout();
+        if (this.reqs.delete(request)) {
+          onCallerTimeout();
+        }
       };
-      req = Ajax.request(method, this.endpointURL(), headers, body, this.timeout, ontimeout, (resp) => {
-        this.reqs.delete(req);
-        if (this.isActive()) {
+      request.req = Ajax.request(method, this.endpointURL(), headers, body, this.timeout, ontimeout, (resp) => {
+        if (this.reqs.delete(request)) {
           callback(resp);
         }
       });
-      this.reqs.add(req);
     }
   };
   var serializer_default = {
@@ -873,6 +922,75 @@
       return { join_ref: null, ref: null, topic, event, payload: data };
     }
   };
+  var Connection = class {
+    /**
+     * @param {Socket} socket
+     * @param {Object} transport - The transport instance, for example a WebSocket
+     */
+    constructor(socket, transport) {
+      this.socket = socket;
+      this.transport = transport;
+      this.joins = /* @__PURE__ */ new WeakMap();
+      this.pings = /* @__PURE__ */ new Map();
+      this.closing = false;
+      this.ended = false;
+      this.channelsErrored = false;
+      this.closeHandled = false;
+      transport.onopen = () => {
+        if (this.isCurrent()) {
+          socket.onConnOpen();
+        }
+      };
+      transport.onerror = (error) => {
+        if (this.isCurrent()) {
+          socket.onConnError(error);
+        }
+      };
+      transport.onmessage = (event) => {
+        if (this.isCurrent()) {
+          socket.onConnMessage(event);
+        }
+      };
+      transport.onclose = (event) => {
+        if (this.isCurrent() && !this.closeHandled) {
+          this.closeHandled = true;
+          socket.onConnClose(event);
+        }
+      };
+    }
+    /**
+     * Whether this is the connection the socket currently uses. A replaced connection
+     * can still emit events while it closes, but they no longer concern the socket.
+     */
+    isCurrent() {
+      return this.socket.connection === this;
+    }
+    isOpen() {
+      return this.transport.readyState === SOCKET_STATES.open;
+    }
+    isConnecting() {
+      return this.transport.readyState === SOCKET_STATES.connecting;
+    }
+    /**
+     * Whether the channel's current join was sent over this connection.
+     */
+    carried(channel, joinRef = channel.joinRef()) {
+      return this.joins.has(channel) && this.joins.get(channel) === joinRef;
+    }
+    /**
+     * Closes the transport. Its close event then only confirms our close.
+     */
+    close(code, reason) {
+      this.closing = true;
+      this.transport.onerror = function() {
+      };
+      if (code) {
+        this.transport.close(code, reason || "");
+      } else {
+        this.transport.close();
+      }
+    }
+  };
   var Socket = class {
     constructor(endPoint, opts = {}) {
       this.stateChangeCallbacks = { open: [], close: [], error: [], message: [] };
@@ -880,6 +998,8 @@
       this.sendBuffer = [];
       this.ref = 0;
       this.fallbackRef = null;
+      this.fallbackErrorRef = null;
+      this.fallbackHealthCheck = null;
       this.timeout = opts.timeout || DEFAULT_TIMEOUT;
       this.transport = opts.transport || global.WebSocket || LongPoll;
       this.primaryPassedHealthCheck = false;
@@ -890,21 +1010,17 @@
       this.defaultEncoder = serializer_default.encode.bind(serializer_default);
       this.defaultDecoder = serializer_default.decode.bind(serializer_default);
       this.closeWasClean = true;
-      this.disconnecting = false;
       this.binaryType = opts.binaryType || "arraybuffer";
+      this.connection = null;
       this.connectClock = 1;
-      this.pageHidden = false;
-      if (this.transport !== LongPoll) {
-        this.encode = opts.encode || this.defaultEncoder;
-        this.decode = opts.decode || this.defaultDecoder;
-      } else {
-        this.encode = this.defaultEncoder;
-        this.decode = this.defaultDecoder;
-      }
+      this.visibilityConnection = null;
+      this.customEncode = opts.encode;
+      this.customDecode = opts.decode;
+      this.useSerializers();
       let awaitingConnectionOnPageShow = null;
       if (phxWindow && phxWindow.addEventListener) {
         phxWindow.addEventListener("pagehide", (_e) => {
-          if (this.conn) {
+          if (this.connection && !this.connection.ended) {
             this.disconnect();
             awaitingConnectionOnPageShow = this.connectClock;
           }
@@ -916,14 +1032,10 @@
           }
         });
         phxWindow.addEventListener("visibilitychange", () => {
-          if (document.visibilityState === "hidden") {
-            this.pageHidden = true;
-          } else {
-            this.pageHidden = false;
-            if (!this.isConnected() && !this.closeWasClean) {
-              this.teardown(() => this.connect());
-            }
-          }
+          this.handleVisibilityChange();
+        });
+        phxWindow.document && phxWindow.document.addEventListener("resume", () => {
+          this.handleVisibilityChange();
         });
       }
       this.heartbeatIntervalMs = opts.heartbeatIntervalMs || 3e4;
@@ -941,6 +1053,7 @@
           return [10, 50, 100, 150, 200, 250, 500, 1e3, 2e3][tries - 1] || 5e3;
         }
       };
+      this.reconnectWhenHidden = opts.reconnectWhenHidden || false;
       this.logger = opts.logger || null;
       if (!this.logger && opts.debug) {
         this.logger = (kind, msg, data) => {
@@ -955,14 +1068,46 @@
       this.heartbeatTimer = null;
       this.pendingHeartbeatRef = null;
       this.reconnectTimer = new Timer(() => {
-        if (this.pageHidden) {
+        if (this.pageHidden && !this.reconnectWhenHidden) {
           this.log("Not reconnecting as page is hidden!");
           this.teardown();
           return;
         }
-        this.teardown(() => this.connect());
+        this.teardownAndReconnect(() => this.connect());
       }, this.reconnectAfterMs);
       this.authToken = opts.authToken && closure(opts.authToken);
+    }
+    /**
+     * The transport instance of the current connection, for example a WebSocket
+     */
+    get conn() {
+      return this.connection && this.connection.transport;
+    }
+    /**
+     * @internal
+     */
+    get pageHidden() {
+      return phxWindow && phxWindow.document ? phxWindow.document.visibilityState === "hidden" : false;
+    }
+    /**
+     * @internal
+     */
+    handleVisibilityChange() {
+      if (this.pageHidden) {
+        this.visibilityConnection = null;
+        return;
+      }
+      const connection = this.connection;
+      if (connection && connection === this.visibilityConnection && connection.isConnecting()) {
+        return;
+      }
+      if (!this.isConnected() && !this.closeWasClean) {
+        this.reconnectTimer.reset();
+        this.teardownAndReconnect(() => {
+          this.connect();
+          this.visibilityConnection = this.connection;
+        });
+      }
     }
     /**
      * Returns the LongPoll transport reference
@@ -971,21 +1116,44 @@
       return LongPoll;
     }
     /**
+     * Picks the encode and decode functions of the current transport: the `encode` and `decode`
+     * options apply to every transport but LongPoll, which always uses the default serializer.
+     * @private
+     */
+    useSerializers() {
+      if (this.transport !== LongPoll) {
+        this.encode = this.customEncode || this.defaultEncoder;
+        this.decode = this.customDecode || this.defaultDecoder;
+      } else {
+        this.encode = this.defaultEncoder;
+        this.decode = this.defaultDecoder;
+      }
+    }
+    /**
      * Disconnects and replaces the active transport
      *
      * @param {Function} newTransport - The new transport class to instantiate
      *
      */
     replaceTransport(newTransport) {
-      this.connectClock++;
+      const connectClock = ++this.connectClock;
       this.closeWasClean = true;
       clearTimeout(this.fallbackTimer);
       this.reconnectTimer.reset();
-      if (this.conn) {
-        this.conn.close();
-        this.conn = null;
-      }
       this.transport = newTransport;
+      this.useSerializers();
+      const connection = this.connection;
+      if (connection) {
+        const wasOpen = connection.isOpen();
+        this.connection = null;
+        connection.ended = true;
+        connection.close();
+        this.clearHeartbeats();
+        if (wasOpen) {
+          this.triggerChanError("connection_closed", connection);
+        }
+      }
+      return connectClock;
     }
     /**
      * Returns the socket protocol
@@ -1024,14 +1192,13 @@
      */
     disconnect(callback, code, reason) {
       this.connectClock++;
-      this.disconnecting = true;
       this.closeWasClean = true;
       clearTimeout(this.fallbackTimer);
       this.reconnectTimer.reset();
-      this.teardown(() => {
-        this.disconnecting = false;
-        callback && callback();
-      }, code, reason);
+      if (this.connection) {
+        this.connection.ended = true;
+      }
+      this.teardown(callback, code, reason);
     }
     /**
      *
@@ -1045,7 +1212,7 @@
         console && console.log("passing params to connect is deprecated. Instead pass :params to the Socket constructor");
         this.params = closure(params);
       }
-      if (this.conn && !this.disconnecting) {
+      if (this.connection && !this.connection.ended) {
         return;
       }
       if (this.longPollFallbackMs && this.transport !== LongPoll) {
@@ -1123,13 +1290,8 @@
       }
       let ref = this.makeRef();
       let startTime = Date.now();
+      this.connection.pings.set(ref, () => callback(Date.now() - startTime));
       this.push({ topic: "phoenix", event: "heartbeat", payload: {}, ref });
-      let onMsgRef = this.onMessage((msg) => {
-        if (msg.ref === ref) {
-          this.off([onMsgRef]);
-          callback(Date.now() - startTime);
-        }
-      });
       return true;
     }
     /**
@@ -1149,19 +1311,21 @@
      * @private
      */
     transportConnect() {
+      const previous = this.connection;
       this.connectClock++;
       this.closeWasClean = false;
+      clearTimeout(this.reconnectTimer.timer);
       let protocols = void 0;
       if (this.authToken) {
         protocols = ["phoenix", `${AUTH_TOKEN_PREFIX}${btoa(this.authToken()).replace(/=/g, "")}`];
       }
-      this.conn = new this.transport(this.endPointURL(), protocols);
-      this.conn.binaryType = this.binaryType;
-      this.conn.timeout = this.longpollerTimeout;
-      this.conn.onopen = () => this.onConnOpen();
-      this.conn.onerror = (error) => this.onConnError(error);
-      this.conn.onmessage = (event) => this.onConnMessage(event);
-      this.conn.onclose = (event) => this.onConnClose(event);
+      const transport = new this.transport(this.endPointURL(), protocols);
+      transport.binaryType = this.binaryType;
+      transport.timeout = this.longpollerTimeout;
+      this.connection = new Connection(this, transport);
+      if (previous && previous.isOpen()) {
+        this.triggerChanError("connection_closed", previous);
+      }
     }
     getSession(key) {
       return this.sessionStore && this.sessionStore.getItem(key);
@@ -1170,60 +1334,90 @@
       this.sessionStore && this.sessionStore.setItem(key, val);
     }
     connectWithFallback(fallbackTransport, fallbackThreshold = 2500) {
-      clearTimeout(this.fallbackTimer);
+      this.cancelFallback();
       let established = false;
       let primaryTransport = true;
-      let openRef, errorRef;
+      let errorRef;
+      let connectClock;
+      const isCurrent = () => connectClock === this.connectClock && !this.closeWasClean;
       let fallbackTransportName = this.transportName(fallbackTransport);
       let fallback = (reason) => {
         this.log("transport", `falling back to ${fallbackTransportName}...`, reason);
-        this.off([openRef, errorRef]);
+        this.off([errorRef]);
         primaryTransport = false;
-        this.replaceTransport(fallbackTransport);
+        const replaceClock = this.replaceTransport(fallbackTransport);
+        if (replaceClock !== this.connectClock) {
+          return;
+        }
         this.transportConnect();
       };
       if (this.getSession(`phx:fallback:${fallbackTransportName}`)) {
         return fallback("memorized");
       }
       this.fallbackTimer = setTimeout(fallback, fallbackThreshold);
-      errorRef = this.onError((reason) => {
+      errorRef = this.fallbackErrorRef = this.onError((reason) => {
+        if (!isCurrent()) {
+          return;
+        }
         this.log("transport", "error", reason);
         if (primaryTransport && !established) {
           clearTimeout(this.fallbackTimer);
           fallback(reason);
         }
       });
-      if (this.fallbackRef) {
-        this.off([this.fallbackRef]);
-      }
       this.fallbackRef = this.onOpen(() => {
-        established = true;
         if (!primaryTransport) {
+          if (this.transport !== fallbackTransport || this.closeWasClean) {
+            return;
+          }
           let fallbackTransportName2 = this.transportName(fallbackTransport);
           if (!this.primaryPassedHealthCheck) {
             this.storeSession(`phx:fallback:${fallbackTransportName2}`, "true");
           }
           return this.log("transport", `established ${fallbackTransportName2} fallback`);
         }
+        if (!isCurrent()) {
+          return;
+        }
+        established = true;
         clearTimeout(this.fallbackTimer);
         this.fallbackTimer = setTimeout(fallback, fallbackThreshold);
+      });
+      this.fallbackHealthCheck = () => {
+        if (!isCurrent()) {
+          return;
+        }
         this.ping((rtt) => {
           this.log("transport", "connected to primary after", rtt);
           this.primaryPassedHealthCheck = true;
           clearTimeout(this.fallbackTimer);
         });
-      });
+      };
       this.transportConnect();
+      connectClock = this.connectClock;
+    }
+    /**
+     * @private
+     *
+     * Stops the fallback of the current connection attempt, see connectWithFallback
+     */
+    cancelFallback() {
+      clearTimeout(this.fallbackTimer);
+      this.off([this.fallbackRef, this.fallbackErrorRef]);
+      this.fallbackHealthCheck = null;
     }
     clearHeartbeats() {
       clearTimeout(this.heartbeatTimer);
       clearTimeout(this.heartbeatTimeoutTimer);
+      this.pendingHeartbeatRef = null;
     }
     onConnOpen() {
       if (this.hasLogger()) this.log("transport", `${this.transportName(this.transport)} connected to ${this.endPointURL()}`);
       this.closeWasClean = false;
-      this.disconnecting = false;
       this.establishedConnections++;
+      if (this.fallbackHealthCheck) {
+        this.fallbackHealthCheck();
+      }
       this.flushSendBuffer();
       this.reconnectTimer.reset();
       this.resetHeartbeat();
@@ -1234,52 +1428,81 @@
      */
     heartbeatTimeout() {
       if (this.pendingHeartbeatRef) {
+        const connection = this.connection;
         this.pendingHeartbeatRef = null;
         if (this.hasLogger()) {
           this.log("transport", "heartbeat timeout. Attempting to re-establish connection");
         }
-        this.triggerChanError();
         this.closeWasClean = false;
-        this.teardown(() => this.reconnectTimer.scheduleTimeout(), WS_CLOSE_NORMAL, "heartbeat timeout");
+        if (connection) {
+          connection.close(WS_CLOSE_NORMAL, "heartbeat timeout");
+        }
+        if (!this.stillUses(connection)) {
+          return;
+        }
+        this.triggerChanError("heartbeat_timeout");
+        if (!this.stillUses(connection)) {
+          return;
+        }
+        this.teardownAndReconnect(() => this.reconnectTimer.scheduleTimeout());
       }
     }
     resetHeartbeat() {
       if (this.conn && this.conn.skipHeartbeat) {
         return;
       }
-      this.pendingHeartbeatRef = null;
       this.clearHeartbeats();
       this.heartbeatTimer = setTimeout(() => this.sendHeartbeat(), this.heartbeatIntervalMs);
     }
+    /**
+     * @private
+     *
+     * Tears down the current connection to reconnect afterwards, unless the socket was
+     * disconnected or connected again in the meantime, which takes precedence.
+     */
+    teardownAndReconnect(reconnect) {
+      const connection = this.connection;
+      const connectClock = this.connectClock;
+      this.teardown(() => {
+        if (connectClock !== this.connectClock || connection && connection.ended) {
+          return;
+        }
+        reconnect();
+      });
+    }
+    /**
+     * @private
+     *
+     * Whether the socket still uses the connection and did not give up on it. User callbacks
+     * can disconnect or connect, so code continuing after them checks this first.
+     */
+    stillUses(connection) {
+      return this.connection === connection && !(connection && connection.ended);
+    }
     teardown(callback, code, reason) {
-      if (!this.conn) {
+      const connection = this.connection;
+      if (!connection) {
         return callback && callback();
       }
-      const connToClose = this.conn;
-      this.waitForBufferDone(connToClose, () => {
-        if (code) {
-          connToClose.close(code, reason || "");
-        } else {
-          connToClose.close();
+      this.clearHeartbeats();
+      this.waitForBufferDone(connection.transport, () => {
+        if (!connection.closing) {
+          const wasOpened = !connection.isConnecting();
+          connection.close(code, reason);
+          if (wasOpened) {
+            this.triggerChanError("connection_closed", connection);
+          }
         }
-        this.waitForSocketClosed(connToClose, () => {
-          if (this.conn === connToClose) {
-            this.conn.onopen = function() {
-            };
-            this.conn.onerror = function() {
-            };
-            this.conn.onmessage = function() {
-            };
-            this.conn.onclose = function() {
-            };
-            this.conn = null;
+        this.waitForSocketClosed(connection.transport, () => {
+          if (this.connection === connection) {
+            this.connection = null;
           }
           callback && callback();
         });
       });
     }
     waitForBufferDone(conn, callback, tries = 1) {
-      if (tries === 5 || !conn.bufferedAmount) {
+      if (tries === 5 || !conn.bufferedAmount || conn.readyState !== SOCKET_STATES.open) {
         callback();
         return;
       }
@@ -1297,13 +1520,12 @@
       }, 150 * tries);
     }
     onConnClose(event) {
-      if (this.conn) this.conn.onclose = () => {
-      };
-      let closeCode = event && event.code;
+      const connection = this.connection;
       if (this.hasLogger()) this.log("transport", "close", event);
-      this.triggerChanError();
       this.clearHeartbeats();
-      if (!this.closeWasClean && closeCode !== 1e3) {
+      const closedByUs = !!(connection && connection.closing);
+      this.triggerChanError("connection_closed", connection);
+      if (this.stillUses(connection) && !closedByUs && !this.closeWasClean) {
         this.reconnectTimer.scheduleTimeout();
       }
       this.stateChangeCallbacks.close.forEach(([, callback]) => callback(event));
@@ -1312,23 +1534,36 @@
      * @private
      */
     onConnError(error) {
+      const connection = this.connection;
       if (this.hasLogger()) this.log("transport", "error", error);
       let transportBefore = this.transport;
       let establishedBefore = this.establishedConnections;
       this.stateChangeCallbacks.error.forEach(([, callback]) => {
         callback(error, transportBefore, establishedBefore);
       });
-      if (transportBefore === this.transport || establishedBefore > 0) {
-        this.triggerChanError();
-      }
+      this.triggerChanError("connection_error", connection);
     }
     /**
      * @private
+     *
+     * Errors the channels, as they need to rejoin once the given connection stopped being open.
      */
-    triggerChanError() {
-      this.channels.forEach((channel) => {
+    triggerChanError(reason, connection = this.connection) {
+      let erroredBefore = false;
+      if (connection && !connection.isOpen()) {
+        erroredBefore = connection.channelsErrored;
+        connection.channelsErrored = true;
+      }
+      const joins = this.channels.map((channel) => [channel, channel.joinRef()]);
+      joins.forEach(([channel, joinRef]) => {
+        if (channel.joinRef() !== joinRef) {
+          return;
+        }
+        if (connection && (erroredBefore || !connection.isCurrent()) && !connection.carried(channel, joinRef)) {
+          return;
+        }
         if (!(channel.isErrored() || channel.isLeaving() || channel.isClosed())) {
-          channel.trigger(CHANNEL_EVENTS.error);
+          channel.trigger(CHANNEL_EVENTS.error, { source: "transport", reason });
         }
       });
     }
@@ -1389,17 +1624,48 @@
     }
     /**
      * @param {Object} data
+     * @param {Channel} [channel] - The channel the push belongs to, if any
      */
-    push(data) {
+    push(data, channel) {
       if (this.hasLogger()) {
         let { topic, event, payload, ref, join_ref } = data;
         this.log("push", `${topic} ${event} (${join_ref}, ${ref})`, payload);
       }
       if (this.isConnected()) {
-        this.encode(data, (result) => this.conn.send(result));
+        this.send(data, channel);
       } else {
-        this.sendBuffer.push(() => this.encode(data, (result) => this.conn.send(result)));
+        this.sendBuffer.push(() => {
+          if (!this.isOutdated(data, channel)) {
+            this.send(data, channel);
+          }
+        });
       }
+    }
+    /**
+     * @private
+     */
+    send(data, channel) {
+      const connection = this.connection;
+      if (channel && data.event === CHANNEL_EVENTS.join) {
+        connection.joins.set(channel, data.join_ref);
+      }
+      this.encode(data, (result) => {
+        if (!connection.isCurrent() || !connection.isOpen()) {
+          return;
+        }
+        if (data.event !== CHANNEL_EVENTS.leave && this.isOutdated(data, channel)) {
+          return;
+        }
+        connection.transport.send(result);
+      });
+    }
+    /**
+     * @private
+     *
+     * Whether the push was made for an earlier join of its channel, or the channel left since.
+     */
+    isOutdated(data, channel) {
+      return !!channel && (data.join_ref !== channel.joinRef() || channel.isClosed());
     }
     /**
      * Return the next message ref, accounting for overflows
@@ -1429,24 +1695,35 @@
       }
     }
     onConnMessage(rawMessage) {
+      const connection = this.connection;
+      const wasOpen = connection && connection.isOpen();
       this.decode(rawMessage.data, (msg) => {
+        if (connection !== this.connection || wasOpen && !connection.isOpen()) {
+          return;
+        }
         let { topic, event, payload, ref, join_ref } = msg;
         if (ref && ref === this.pendingHeartbeatRef) {
           this.clearHeartbeats();
-          this.pendingHeartbeatRef = null;
           this.heartbeatTimer = setTimeout(() => this.sendHeartbeat(), this.heartbeatIntervalMs);
         }
         if (this.hasLogger()) this.log("receive", `${payload.status || ""} ${topic} ${event} ${ref && "(" + ref + ")" || ""}`, payload);
-        for (let i = 0; i < this.channels.length; i++) {
-          const channel = this.channels[i];
+        const channels = this.channels;
+        for (let i = 0; i < channels.length; i++) {
+          const channel = channels[i];
           if (!channel.isMember(topic, event, payload, join_ref)) {
             continue;
           }
           channel.trigger(event, payload, ref, join_ref);
         }
-        for (let i = 0; i < this.stateChangeCallbacks.message.length; i++) {
-          let [, callback] = this.stateChangeCallbacks.message[i];
+        const callbacks = this.stateChangeCallbacks.message;
+        for (let i = 0; i < callbacks.length; i++) {
+          let [, callback] = callbacks[i];
           callback(msg);
+        }
+        const ping = ref && connection.pings.get(ref);
+        if (ping) {
+          connection.pings.delete(ref);
+          ping();
         }
       });
     }
@@ -1489,6 +1766,7 @@
   var PHX_UPLOAD_REF = "data-phx-upload-ref";
   var PHX_PREFLIGHTED_REFS = "data-phx-preflighted-refs";
   var PHX_DONE_REFS = "data-phx-done-refs";
+  var PHX_ERROR_REFS = "data-phx-error-refs";
   var PHX_DROP_TARGET = "drop-target";
   var PHX_ACTIVE_ENTRY_REFS = "data-phx-active-refs";
   var PHX_LIVE_FILE_UPDATED = "phx:live-file:updated";
@@ -1537,6 +1815,7 @@
   var PHX_DEBOUNCE = "debounce";
   var PHX_THROTTLE = "throttle";
   var PHX_UPDATE = "update";
+  var PHX_PATCH_FOCUSED = "patch-focused";
   var PHX_STREAM = "stream";
   var PHX_STREAM_REF = "data-phx-stream";
   var PHX_PORTAL = "data-phx-portal";
@@ -1574,11 +1853,14 @@
   var COMPONENTS = "c";
   var KEYED = "k";
   var KEYED_COUNT = "kc";
+  var KEYED_MOVED = "km";
   var EVENTS = "e";
   var REPLY = "r";
   var TITLE = "t";
   var TEMPLATES = "p";
   var STREAM = "stream";
+  var PHX_LV_DIAGNOSTIC_EVENT = "phx:live-view:diagnostic";
+  var PHX_LV_DIAGNOSTIC_VERSION = 1;
   var EntryUploader = class {
     constructor(entry, config, liveSocket2) {
       const { chunk_size, chunk_timeout } = config;
@@ -1597,9 +1879,17 @@
       if (this.errored) {
         return;
       }
+      this.entry.view.cancelSubmit(this.entry.fileEl.form, {
+        reason: "upload-failed",
+        inputs: [this.entry.fileEl]
+      });
       this.uploadChannel.leave();
       this.errored = true;
       this.chunkTimer != null && clearTimeout(this.chunkTimer);
+      if (reason === "writer_error") {
+        this.entry.fail(reason, false);
+        return;
+      }
       this.entry.error(reason);
     }
     upload() {
@@ -1615,17 +1905,23 @@
         this.offset,
         this.chunkSize + this.offset
       );
+      const onError = () => {
+        this.entry.view.logError(
+          "upload.read-failed",
+          "Read error: " + (reader.error || "aborted"),
+          { entry: this.entry, offset: this.offset }
+        );
+        this.error("failed");
+      };
+      reader.onerror = onError;
+      reader.onabort = onError;
       reader.onload = (e) => {
-        if (e.target?.error === null) {
-          this.offset += /** @type {ArrayBuffer} */
-          e.target.result.byteLength;
-          this.pushChunk(
-            /** @type {ArrayBuffer} */
-            e.target.result
-          );
-        } else {
-          return logError("Read error: " + e.target?.error);
-        }
+        this.offset += /** @type {ArrayBuffer} */
+        e.target.result.byteLength;
+        this.pushChunk(
+          /** @type {ArrayBuffer} */
+          e.target.result
+        );
       };
       reader.readAsArrayBuffer(blob);
     }
@@ -1641,10 +1937,29 @@
             this.liveSocket.getLatencySim() || 0
           );
         }
-      }).receive("error", ({ reason }) => this.error(reason));
+      }).receive("error", ({ reason }) => this.error(reason)).receive("timeout", () => this.error("timeout"));
     }
   };
-  var logError = (msg, obj) => console.error && console.error(msg, obj);
+  var dispatchDiagnostic = (diagnostic) => {
+    window.dispatchEvent(
+      new CustomEvent(PHX_LV_DIAGNOSTIC_EVENT, {
+        detail: {
+          version: PHX_LV_DIAGNOSTIC_VERSION,
+          ...diagnostic
+        }
+      })
+    );
+  };
+  var logError = (code, message, metadata, context) => {
+    console.error && console.error(message, metadata);
+    dispatchDiagnostic({
+      level: "error",
+      code,
+      message,
+      metadata,
+      ...context
+    });
+  };
   var ensureSameOrigin = (href, kind) => {
     let url;
     try {
@@ -1660,34 +1975,52 @@
       );
     }
   };
+  var resolveURL = (href) => {
+    try {
+      return new URL(href, document.baseURI).href;
+    } catch {
+      return href;
+    }
+  };
   var isCid = (cid) => {
     const type = typeof cid;
     return type === "number" || type === "string" && /^(0|[1-9]\d*)$/.test(cid);
   };
-  function detectDuplicateIds() {
-    const ids = /* @__PURE__ */ new Set();
+  function detectDuplicateIds(reportError = logError) {
+    const ids = /* @__PURE__ */ new Map();
     const elems = document.querySelectorAll("*[id]");
     for (let i = 0, len = elems.length; i < len; i++) {
-      if (ids.has(elems[i].id)) {
-        console.error(
-          `Multiple IDs detected: ${elems[i].id}. Ensure unique element ids.`
+      const id = elems[i].id;
+      const existing = ids.get(id);
+      if (existing) {
+        reportError(
+          "dom.duplicate-id",
+          `Multiple IDs detected: ${id}. Ensure unique element ids.`,
+          { id, elements: [existing, elems[i]] },
+          { attribution: "app" }
         );
       } else {
-        ids.add(elems[i].id);
+        ids.set(id, elems[i]);
       }
     }
   }
-  function detectInvalidStreamInserts(inserts) {
-    const errors = /* @__PURE__ */ new Set();
+  function detectInvalidStreamInserts(inserts, reportError = logError) {
+    const invalidContainers = /* @__PURE__ */ new Set();
     Object.keys(inserts).forEach((id) => {
       const streamEl = document.getElementById(id);
       if (streamEl && streamEl.parentElement && streamEl.parentElement.getAttribute("phx-update") !== "stream") {
-        errors.add(
-          `The stream container with id "${streamEl.parentElement.id}" is missing the phx-update="stream" attribute. Ensure it is set for streams to work properly.`
-        );
+        invalidContainers.add(streamEl.parentElement);
       }
     });
-    errors.forEach((error) => console.error(error));
+    invalidContainers.forEach((container) => {
+      const id = container.id;
+      reportError(
+        "dom.invalid-stream-container",
+        `The stream container with id "${id}" is missing the phx-update="stream" attribute. Ensure it is set for streams to work properly.`,
+        { id, container },
+        { attribution: "app" }
+      );
+    });
   }
   var debug = (view, kind, msg, obj) => {
     if (view.liveSocket.isDebugEnabled()) {
@@ -1699,6 +2032,13 @@
   };
   var clone = (obj) => {
     return JSON.parse(JSON.stringify(obj));
+  };
+  var deepClone = (obj) => {
+    if ("structuredClone" in window) {
+      return structuredClone(obj);
+    } else {
+      return JSON.parse(JSON.stringify(obj));
+    }
   };
   var closestPhxBinding = (startEl, binding, borderEl) => {
     let el = startEl;
@@ -1791,12 +2131,6 @@
       const expires = typeof maxAgeSeconds === "number" ? ` max-age=${maxAgeSeconds};` : "";
       document.cookie = `${name}=${value};${expires} path=/`;
     },
-    getCookie(name) {
-      return document.cookie.replace(
-        new RegExp(`(?:(?:^|.*;s*)${name}s*=s*([^;]*).*$)|^.*$`),
-        "$1"
-      );
-    },
     deleteCookie(name) {
       document.cookie = `${name}=; max-age=-1; path=/`;
     },
@@ -1822,7 +2156,12 @@
   var browser_default = Browser;
   var DOM = {
     byId(id) {
-      return document.getElementById(id) || logError(`no id found for ${id}`);
+      return document.getElementById(id) || logError(
+        "dom.element-not-found",
+        `no id found for ${id}`,
+        { id },
+        { attribution: "internal" }
+      );
     },
     elementFromTarget(target) {
       if (!(target instanceof Node)) {
@@ -1849,11 +2188,6 @@
         array.forEach(callback);
       }
       return array;
-    },
-    childNodeLength(html) {
-      const template = document.createElement("template");
-      template.innerHTML = html;
-      return template.content.childElementCount;
     },
     isUploadInput(el) {
       return el.type === "file" && el.getAttribute(PHX_UPLOAD_REF) !== null;
@@ -1888,11 +2222,12 @@
     isPhxDestroyed(node) {
       return node.id && DOM.private(node, "destroyed") ? true : false;
     },
-    wantsNewTab(e) {
+    wantsNewTab(e, el = e.target) {
       const wantsNewTab = e.ctrlKey || e.shiftKey || e.metaKey || e.button && e.button === 1;
-      const isDownload = e.target instanceof HTMLAnchorElement && e.target.hasAttribute("download");
-      const isTargetBlank = e.target.hasAttribute("target") && e.target.getAttribute("target").toLowerCase() === "_blank";
-      const isTargetNamedTab = e.target.hasAttribute("target") && !e.target.getAttribute("target").startsWith("_");
+      const isDownload = el instanceof HTMLAnchorElement && el.hasAttribute("download");
+      const target = e.submitter && e.submitter.hasAttribute("formtarget") ? e.submitter.getAttribute("formtarget") : el.getAttribute("target");
+      const isTargetBlank = target !== null && target.toLowerCase() === "_blank";
+      const isTargetNamedTab = target !== null && target !== "" && !target.startsWith("_");
       return wantsNewTab || isTargetBlank || isDownload || isTargetNamedTab;
     },
     isUnloadableFormSubmit(e) {
@@ -1938,6 +2273,9 @@
       this.putPrivate(el, "destroyed", true);
     },
     findPhxChildrenInFragment(html, parentId) {
+      if (!new RegExp(PHX_PARENT_ID, "i").test(html)) {
+        return [];
+      }
       const template = document.createElement("template");
       template.innerHTML = html;
       return this.findPhxChildren(template.content, parentId);
@@ -2052,7 +2390,12 @@
           const trigger = () => throttle ? this.deletePrivate(el, THROTTLED) : callback();
           const currentCycle = this.incCycle(el, DEBOUNCE_TRIGGER, trigger);
           if (isNaN(timeout)) {
-            return logError(`invalid throttle/debounce value: ${value}`);
+            return logError(
+              "dom.invalid-debounce",
+              `invalid throttle/debounce value: ${value}`,
+              { el, value },
+              { attribution: "app" }
+            );
           }
           if (throttle) {
             let newKeyDown = false;
@@ -2141,10 +2484,15 @@
       if (el.isConnected) {
         el.setAttribute("data-phx-hook", "");
       } else {
-        console.error(`
+        logError(
+          "hook.non-connected-element",
+          `
         hook attached to non-connected DOM element
         ensure you are calling createHook within your connectedCallback. ${el.outerHTML}
-      `);
+      `,
+          { el },
+          { attribution: "app" }
+        );
       }
       this.putPrivate(el, "custom-el-hook", hook);
     },
@@ -2202,7 +2550,7 @@
         detail: opts.detail || {}
       };
       const event = name === "click" ? new MouseEvent("click", eventOpts) : new CustomEvent(name, eventOpts);
-      target.dispatchEvent(event);
+      return target.dispatchEvent(event);
     },
     cloneNode(node, html) {
       if (typeof html === "undefined") {
@@ -2261,7 +2609,7 @@
       }
     },
     hasSelectionRange(el) {
-      return el.setSelectionRange && (el.type === "text" || el.type === "textarea");
+      return el.setSelectionRange && ["text", "textarea", "search", "url", "tel", "password"].includes(el.type);
     },
     restoreFocus(focused, selectionStart, selectionEnd) {
       if (focused instanceof HTMLSelectElement) {
@@ -2307,19 +2655,22 @@
     isNowTriggerFormExternal(el, phxTriggerExternal) {
       return el.getAttribute && el.getAttribute(phxTriggerExternal) !== null && document.body.contains(el);
     },
-    cleanChildNodes(container, phxUpdate) {
+    cleanChildNodes(container, phxUpdate, reportError = logError) {
       if (DOM.isPhxUpdate(container, phxUpdate, ["append", "prepend", PHX_STREAM])) {
         const toRemove = [];
         container.childNodes.forEach((childNode) => {
           if (!("id" in childNode) || !childNode.id) {
             const isEmptyTextNode = childNode.nodeType === Node.TEXT_NODE && childNode.nodeValue && childNode.nodeValue.trim() === "";
             if (!isEmptyTextNode && childNode.nodeType !== Node.COMMENT_NODE) {
-              logError(
+              reportError(
+                "dom.invalid-phx-update-child",
                 `only HTML element tags with an id are allowed inside containers with phx-update.
 
 removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || childNode.nodeValue || "").trim()}"
 
-`
+`,
+                { container, childNode, phxUpdate },
+                { attribution: "app" }
               );
             }
             toRemove.push(childNode);
@@ -2367,11 +2718,6 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         return typeof defaultVal === "function" ? defaultVal() : defaultVal;
       }
     },
-    deleteSticky(el, name) {
-      this.updatePrivate(el, "sticky", [], (ops) => {
-        return ops.filter(([existingName, _]) => existingName !== name);
-      });
-    },
     putSticky(el, name, op) {
       const stashedResult = op(el);
       this.updatePrivate(el, "sticky", [], (ops) => {
@@ -2405,9 +2751,10 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
   var dom_default = DOM;
   var UploadEntry = class {
     static isActive(fileEl, file) {
-      const isNew = file._phxRef === void 0;
+      const ref = file._phxRef;
+      const isNew = ref === void 0;
       const activeRefs = fileEl.getAttribute(PHX_ACTIVE_ENTRY_REFS).split(",");
-      const isActive = activeRefs.indexOf(LiveUploader.genFileRef(file)) >= 0;
+      const isActive = !isNew && activeRefs.indexOf(ref) >= 0;
       return file.size > 0 && (isNew || isActive);
     }
     static isPreflighted(fileEl, file) {
@@ -2429,8 +2776,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.meta = null;
       this._isCancelled = false;
       this._isDone = false;
+      this._isErrored = false;
       this._progress = 0;
       this._lastProgressSent = -1;
+      this._onCancel = function() {
+      };
       this._onDone = function() {
       };
       this._onElUpdated = this.onElUpdated.bind(this);
@@ -2464,24 +2814,56 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.file._preflightInProgress = false;
       this._isCancelled = true;
       this._isDone = true;
-      this._onDone();
+      try {
+        this._onCancel();
+      } finally {
+        this._onDone();
+      }
     }
     isDone() {
       return this._isDone;
     }
     error(reason = "failed") {
-      this.fileEl.removeEventListener(PHX_LIVE_FILE_UPDATED, this._onElUpdated);
-      this.view.pushFileProgress(this.fileEl, this.ref, { error: reason });
-      if (!this.isAutoUpload()) {
-        LiveUploader.clearFiles(this.fileEl);
-      }
+      this.fail(reason, true);
+    }
+    isErrored() {
+      return this._isErrored;
     }
     isAutoUpload() {
       return this.autoUpload;
     }
+    onCancel(callback) {
+      if (this.isCancelled()) {
+        callback();
+      } else {
+        this._onCancel = callback;
+      }
+    }
     //private
+    // notifyServer is false when the server already recorded the failure,
+    // for example for upload writer errors
+    fail(reason, notifyServer) {
+      if (this._isErrored) {
+        return;
+      }
+      this._isErrored = true;
+      this._isDone = true;
+      this.fileEl.removeEventListener(PHX_LIVE_FILE_UPDATED, this._onElUpdated);
+      try {
+        if (notifyServer) {
+          this.view.pushFileProgress(this.fileEl, this.ref, { error: reason });
+        }
+        if (!this.isAutoUpload()) {
+          LiveUploader.clearFiles(this.fileEl);
+        }
+      } finally {
+        this._onDone();
+      }
+    }
     onDone(callback) {
       this._onDone = () => {
+        this._onDone = function() {
+        };
         this.fileEl.removeEventListener(PHX_LIVE_FILE_UPDATED, this._onElUpdated);
         callback();
       };
@@ -2506,7 +2888,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     uploader(uploaders) {
       if (this.meta.uploader) {
-        const callback = uploaders[this.meta.uploader] || logError(`no uploader configured for ${this.meta.uploader}`);
+        const callback = uploaders[this.meta.uploader] || this.view.logError(
+          "upload.missing-uploader",
+          `no uploader configured for ${this.meta.uploader}`,
+          { uploader: this.meta.uploader, uploaders }
+        );
         return { name: this.meta.uploader, callback };
       } else {
         return { name: "channel", callback: channelUploader };
@@ -2515,10 +2901,16 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     zipPostFlight(resp) {
       this.meta = resp.entries[this.ref];
       if (!this.meta) {
-        logError(`no preflight upload response returned with ref ${this.ref}`, {
-          input: this.fileEl,
-          response: resp
-        });
+        this.view.logError(
+          "upload.missing-preflight-response",
+          `no preflight upload response returned with ref ${this.ref}`,
+          {
+            ref: this.ref,
+            input: this.fileEl,
+            response: resp
+          },
+          { attribution: "internal" }
+        );
       }
     }
   };
@@ -2549,6 +2941,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         }
       });
       return active > 0;
+    }
+    static inputsWithUploadErrors(formEl) {
+      return dom_default.findUploadInputs(formEl).filter(
+        (input) => (input.getAttribute(PHX_ERROR_REFS) || "") !== ""
+      );
     }
     static serializeUploads(inputEl) {
       const files = this.activeFiles(inputEl);
@@ -2607,8 +3004,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
     }
     static activeFileInputs(formEl) {
-      const fileInputs = dom_default.findUploadInputs(formEl);
-      return Array.from(fileInputs).filter(
+      return dom_default.findUploadInputs(formEl).filter(
         (el) => el.files && this.activeFiles(el).length > 0
       );
     }
@@ -2618,8 +3014,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       );
     }
     static inputsAwaitingPreflight(formEl) {
-      const fileInputs = dom_default.findUploadInputs(formEl);
-      return Array.from(fileInputs).filter(
+      return dom_default.findUploadInputs(formEl).filter(
         (input) => this.filesAwaitingPreflight(input).length > 0
       );
     }
@@ -2646,6 +3041,9 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     entries() {
       return this._entries;
+    }
+    cancel() {
+      this._entries.filter((entry) => !entry.isDone()).forEach((entry) => entry.cancel());
     }
     initAdapterUpload(resp, onError, liveSocket2) {
       this._entries = this._entries.map((entry) => {
@@ -2826,6 +3224,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           });
         }
       );
+      this.throttles = [onTopOverrun, onFirstChildAtTop, onLastChildAtBottom];
       this.onScroll = (_e) => {
         const scrollNow = scrollTop(this.scrollContainer);
         if (pendingOp) {
@@ -2869,6 +3268,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
     },
     destroyed() {
+      this.throttles?.forEach((throttled) => throttled.cancel());
+      this.throttles = null;
       if (this.scrollContainer) {
         this.scrollContainer.removeEventListener("scroll", this.onScroll);
       } else {
@@ -2877,18 +3278,18 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     },
     throttle(interval, callback) {
       let lastCallAt = 0;
-      let timer;
-      return (...args) => {
+      let timer = null;
+      const throttled = (...args) => {
         const now = Date.now();
         const remainingTime = interval - (now - lastCallAt);
         if (remainingTime <= 0 || remainingTime > interval) {
-          if (timer) {
+          if (timer !== null) {
             clearTimeout(timer);
             timer = null;
           }
           lastCallAt = now;
           callback(...args);
-        } else if (!timer) {
+        } else if (timer === null) {
           timer = setTimeout(() => {
             lastCallAt = Date.now();
             timer = null;
@@ -2896,6 +3297,13 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           }, remainingTime);
         }
       };
+      throttled.cancel = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+      return throttled;
     },
     findOverrunTarget() {
       let rect;
@@ -2922,21 +3330,49 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     preflightedRefs() {
       return this.el.getAttribute(PHX_PREFLIGHTED_REFS);
     },
+    errorRefs() {
+      return this.el.getAttribute(PHX_ERROR_REFS) || "";
+    },
+    hasSelectedFiles() {
+      return (this.el.files?.length || 0) > 0 || LiveUploader.activeFiles(this.el).length > 0 || this.activeRefs() !== "" || this.errorRefs() !== "";
+    },
+    maybeRemoveRequired() {
+      if (this.hasSelectedFiles()) {
+        this.el.removeAttribute("required");
+      }
+    },
     mounted() {
       this.js().ignoreAttributes(this.el, ["value"]);
       this.preflightedWas = this.preflightedRefs();
+      this.errorRefsWas = this.errorRefs();
+      this.el.addEventListener("input", () => this.maybeRemoveRequired());
+      this.maybeRemoveRequired();
     },
     updated() {
       const newPreflights = this.preflightedRefs();
+      const newErrorRefs = this.errorRefs();
+      if (this.errorRefsWas !== newErrorRefs) {
+        this.errorRefsWas = newErrorRefs;
+        if (newErrorRefs !== "") {
+          this.__view().cancelSubmit(this.el.form, {
+            reason: "entry-errors",
+            inputs: [this.el]
+          });
+        }
+      }
       if (this.preflightedWas !== newPreflights) {
         this.preflightedWas = newPreflights;
         if (newPreflights === "") {
-          this.__view().cancelSubmit(this.el.form);
+          this.__view().cancelSubmit(this.el.form, {
+            reason: "entries-removed",
+            inputs: [this.el]
+          });
         }
       }
       if (this.activeRefs() === "") {
         this.el.value = "";
       }
+      this.maybeRemoveRequired();
       this.el.dispatchEvent(new CustomEvent(PHX_LIVE_FILE_UPDATED));
     }
   };
@@ -2987,20 +3423,21 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     InfiniteScroll
   };
   var hooks_default = Hooks;
-  var ElementRef = class {
+  var ElementRef = class _ElementRef {
     static onUnlock(el, callback) {
-      if (!dom_default.isLocked(el) && !el.closest(`[${PHX_REF_LOCK}]`)) {
+      const closestLock = el.closest(`[${PHX_REF_LOCK}]`);
+      if (!closestLock) {
         return callback();
       }
-      const closestLock = el.closest(`[${PHX_REF_LOCK}]`);
-      const ref = closestLock.closest(`[${PHX_REF_LOCK}]`).getAttribute(PHX_REF_LOCK);
-      closestLock.addEventListener(
-        `phx:undo-lock:${ref}`,
-        () => {
-          callback();
-        },
-        { once: true }
-      );
+      const ref = closestLock.getAttribute(PHX_REF_LOCK);
+      const event = `phx:undo-lock:${ref}`;
+      const onUnlock = (e) => {
+        if (e.target !== closestLock)
+          return;
+        closestLock.removeEventListener(event, onUnlock);
+        _ElementRef.onUnlock(el, callback);
+      };
+      closestLock.addEventListener(event, onUnlock);
     }
     constructor(el) {
       this.el = el;
@@ -3315,7 +3752,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
     }
   }
-  var specialElHandlers = {
+  var specialElHandlers_default = {
     OPTION: function(fromEl, toEl) {
       var parentNode = fromEl.parentNode;
       if (parentNode) {
@@ -3400,7 +3837,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
   };
   var ELEMENT_NODE = 1;
-  var DOCUMENT_FRAGMENT_NODE$1 = 11;
+  var DOCUMENT_FRAGMENT_NODE2 = 11;
   var TEXT_NODE = 3;
   var COMMENT_NODE = 8;
   function noop() {
@@ -3431,7 +3868,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         } else {
           toNode = toElement(toNode);
         }
-      } else if (toNode.nodeType === DOCUMENT_FRAGMENT_NODE$1) {
+      } else if (toNode.nodeType === DOCUMENT_FRAGMENT_NODE2) {
         toNode = toNode.firstElementChild;
       }
       var getNodeKey = options.getNodeKey || defaultGetNodeKey;
@@ -3447,6 +3884,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         return parent.appendChild(child);
       };
       var childrenOnly = options.childrenOnly === true;
+      var keyedRoot = options.keyedRoot === true;
       var fromNodesLookup = /* @__PURE__ */ Object.create(null);
       var keyedRemovalList = [];
       function addKeyedRemoval(key) {
@@ -3480,7 +3918,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         walkDiscardedChildNodes(node, skipKeyedNodes);
       }
       function indexTree(node) {
-        if (node.nodeType === ELEMENT_NODE || node.nodeType === DOCUMENT_FRAGMENT_NODE$1) {
+        if (node.nodeType === ELEMENT_NODE || node.nodeType === DOCUMENT_FRAGMENT_NODE2) {
           var curChild = node.firstChild;
           while (curChild) {
             var key = getNodeKey(curChild);
@@ -3538,7 +3976,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           var beforeUpdateResult = onBeforeElUpdated(fromEl, toEl);
           if (beforeUpdateResult === false) {
             return;
-          } else if (beforeUpdateResult instanceof HTMLElement) {
+          } else if (beforeUpdateResult instanceof Element) {
             fromEl = beforeUpdateResult;
             indexTree(fromEl);
           }
@@ -3551,7 +3989,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         if (fromEl.nodeName !== "TEXTAREA") {
           morphChildren(fromEl, toEl);
         } else {
-          specialElHandlers.TEXTAREA(fromEl, toEl);
+          specialElHandlers_default.TEXTAREA(fromEl, toEl);
         }
       }
       function morphChildren(fromEl, toEl) {
@@ -3656,9 +4094,34 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             curFromNodeChild = fromNextSibling;
           }
         cleanupFromEl(fromEl, curFromNodeChild, curFromNodeKey);
-        var specialElHandler = specialElHandlers[fromEl.nodeName];
+        var specialElHandler = specialElHandlers_default[fromEl.nodeName];
         if (specialElHandler) {
           specialElHandler(fromEl, toEl);
+        }
+      }
+      function cleanupKeyedNodes() {
+        for (var i = 0, len = keyedRemovalList.length; i < len; i++) {
+          var elToRemove = fromNodesLookup[keyedRemovalList[i]];
+          if (elToRemove) {
+            removeNode(elToRemove, elToRemove.parentNode, false);
+          }
+        }
+      }
+      if (keyedRoot && !childrenOnly) {
+        var fromNodeKey = getNodeKey(fromNode);
+        var toNodeKey = getNodeKey(toNode);
+        if ((fromNodeKey || toNodeKey) && fromNodeKey !== toNodeKey) {
+          if (toNode.actualize) {
+            toNode = toNode.actualize(fromNode.ownerDocument || doc);
+          }
+          onNodeDiscarded(fromNode);
+          if (fromNode.parentNode) {
+            fromNode.parentNode.replaceChild(toNode, fromNode);
+          }
+          handleNodeAdded(toNode);
+          walkDiscardedChildNodes(fromNode, false);
+          cleanupKeyedNodes();
+          return toNode;
         }
       }
       var morphedNode = fromNode;
@@ -3692,14 +4155,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           return;
         }
         morphEl(morphedNode, toNode, childrenOnly);
-        if (keyedRemovalList) {
-          for (var i = 0, len = keyedRemovalList.length; i < len; i++) {
-            var elToRemove = fromNodesLookup[keyedRemovalList[i]];
-            if (elToRemove) {
-              removeNode(elToRemove, elToRemove.parentNode, false);
-            }
-          }
-        }
+        cleanupKeyedNodes();
       }
       if (!childrenOnly && morphedNode !== fromNode && fromNode.parentNode) {
         if (morphedNode.actualize) {
@@ -3711,7 +4167,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     };
   }
   var morphdom = morphdomFactory(morphAttrs);
-  var morphdom_esm_default = morphdom;
+  var index_default = morphdom;
   var DOMPatch = class {
     constructor(view, container, html, streams, targetCID, opts = {}) {
       this.view = view;
@@ -3765,19 +4221,13 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     perform(isJoinPatch) {
       const { view, liveSocket: liveSocket2, html, container } = this;
+      const reportError = (code, message, metadata, context) => view.logError(code, message, metadata, context);
       let targetContainer = this.targetContainer;
       if (this.targetCID) {
-        const closestLock = targetContainer.closest(`[${PHX_REF_LOCK}]`);
-        if (closestLock && !closestLock.isSameNode(targetContainer)) {
-          const clonedTree = dom_default.private(closestLock, PHX_REF_LOCK);
-          if (clonedTree) {
-            targetContainer = clonedTree.querySelector(
-              `[data-phx-component="${this.targetCID}"]`
-            );
-            if (!targetContainer)
-              return;
-          }
-        }
+        const componentTarget = this.componentPatchTarget(targetContainer);
+        if (!componentTarget)
+          return;
+        targetContainer = componentTarget;
       }
       const focused = liveSocket2.getActiveElement();
       const { selectionStart, selectionEnd } = focused && dom_default.hasSelectionRange(focused) ? focused : {};
@@ -3785,6 +4235,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       const phxViewportTop = liveSocket2.binding(PHX_VIEWPORT_TOP);
       const phxViewportBottom = liveSocket2.binding(PHX_VIEWPORT_BOTTOM);
       const phxTriggerExternal = liveSocket2.binding(PHX_TRIGGER_ACTION);
+      const phxPatchFocused = liveSocket2.binding(PHX_PATCH_FOCUSED);
       const added = [];
       const updates = [];
       const appendPrependUpdates = [];
@@ -3797,6 +4248,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           // when we are patching a live component, we do want to patch the root element as well;
           // another case is the recursive patch of a stream item that was kept on reset (-> onBeforeNodeAdded)
           childrenOnly: targetContainer2.getAttribute(PHX_COMPONENT) === null && !withChildren,
+          keyedRoot: targetContainer2.getAttribute(PHX_COMPONENT) != null,
           getNodeKey: (node) => {
             if (!(node instanceof Element))
               return null;
@@ -3827,15 +4279,15 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             } else if (streamAt === -1) {
               const lastChild = parent.lastElementChild;
               if (lastChild && !lastChild.hasAttribute(PHX_STREAM_REF)) {
-                const nonStreamChild = Array.from(parent.children).find(
-                  (c) => !c.hasAttribute(PHX_STREAM_REF)
+                const nonStreamChild = parent.querySelector(
+                  `:scope > :not([${PHX_STREAM_REF}])`
                 );
-                parent.insertBefore(child, nonStreamChild ?? null);
+                parent.insertBefore(child, nonStreamChild);
               } else {
                 parent.appendChild(child);
               }
             } else if (streamAt > 0) {
-              const sibling = Array.from(parent.children)[streamAt];
+              const sibling = parent.children[streamAt] ?? null;
               parent.insertBefore(child, sibling);
             }
           },
@@ -3876,7 +4328,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               this.trackAfterPhxChildAdded(el);
             }
             if (el.nodeName === "SCRIPT" && el.hasAttribute(PHX_RUNTIME_HOOK)) {
-              this.handleRuntimeHook(el, source);
+              el = this.handleRuntimeHook(el, source);
             }
             added.push(el);
           },
@@ -3924,11 +4376,6 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             this.maybeReOrderStream(el, false);
           },
           onBeforeElUpdated: (fromEl, toEl) => {
-            if (fromEl.id && fromEl.isSameNode(targetContainer2) && fromEl.id !== toEl.id) {
-              morphCallbacks.onNodeDiscarded(fromEl);
-              fromEl.replaceWith(toEl);
-              return morphCallbacks.onNodeAdded(toEl);
-            }
             dom_default.syncPendingAttrs(fromEl, toEl);
             dom_default.maintainPrivateHooks(
               fromEl,
@@ -3936,7 +4383,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               phxViewportTop,
               phxViewportBottom
             );
-            dom_default.cleanChildNodes(toEl, phxUpdate);
+            dom_default.cleanChildNodes(toEl, phxUpdate, reportError);
             const isFocusedFormEl = focused && fromEl.isSameNode(focused) && dom_default.isEditableInput(fromEl);
             const focusedSelectChanged = isFocusedFormEl && this.isChangedSelect(fromEl, toEl);
             if (this.skipCIDSibling(toEl)) {
@@ -3969,6 +4416,9 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             if (fromEl.type === "number" && fromEl.validity && fromEl.validity.badInput) {
               return false;
             }
+            if (!dom_default.isPhxChild(toEl) && this.copyNestedPrivateLock(fromEl, toEl)) {
+              return false;
+            }
             fromEl = this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
             if (dom_default.isPhxChild(toEl)) {
               const prevSession = fromEl.getAttribute(PHX_SESSION);
@@ -3980,14 +4430,13 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               dom_default.applyStickyOperations(fromEl);
               return false;
             }
-            this.copyNestedPrivateLock(fromEl, toEl);
             dom_default.copyPrivates(toEl, fromEl);
             if (dom_default.isPortalTemplate(toEl)) {
               portalCallbacks.push(() => this.teleport(toEl, morph));
               fromEl.content.replaceChildren(toEl.content.cloneNode(true));
               return false;
             }
-            if (isFocusedFormEl && fromEl.type !== "hidden" && !focusedSelectChanged) {
+            if (isFocusedFormEl && fromEl.type !== "hidden" && !focusedSelectChanged && !toEl.hasAttribute(phxPatchFocused)) {
               this.trackBeforeUpdated(fromEl, toEl);
               dom_default.mergeFocusedInput(fromEl, toEl);
               dom_default.syncAttrsToProps(fromEl);
@@ -4014,7 +4463,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             }
           }
         };
-        morphdom_esm_default(targetContainer2, source, morphCallbacks);
+        index_default(targetContainer2, source, morphCallbacks);
       };
       this.trackBeforeUpdated(container, container);
       liveSocket2.time("morphdom", () => {
@@ -4065,14 +4514,16 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         });
       });
       if (liveSocket2.isDebugEnabled()) {
-        detectDuplicateIds();
-        detectInvalidStreamInserts(this.streamInserts);
+        detectDuplicateIds(reportError);
+        detectInvalidStreamInserts(this.streamInserts, reportError);
         Array.from(document.querySelectorAll("input[name=id]")).forEach(
           (node) => {
             if (node instanceof HTMLInputElement && node.form) {
-              console.error(
+              reportError(
+                "dom.form-input-name-id",
                 'Detected an input with name="id" inside a form! This will cause problems when patching the DOM.\n',
-                node
+                { el: node },
+                { attribution: "app" }
               );
             }
           }
@@ -4260,6 +4711,19 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     skipCIDSibling(el) {
       return el.nodeType === Node.ELEMENT_NODE && el.hasAttribute(PHX_SKIP);
     }
+    componentPatchTarget(target, boundary = null) {
+      let outermostLock = null;
+      for (let lock = target.parentElement?.closest(`[${PHX_REF_LOCK}]`); lock && lock !== boundary; lock = lock.parentElement?.closest(`[${PHX_REF_LOCK}]`)) {
+        if (boundary === null && !this.view.ownsElement(lock))
+          break;
+        outermostLock = lock;
+      }
+      if (!outermostLock)
+        return target;
+      const clone2 = this.maybeCloneLockedElement(outermostLock, false);
+      const component = dom_default.findComponent(this.view.id, this.targetCID, clone2);
+      return component ? this.componentPatchTarget(component, clone2) : null;
+    }
     maybeCloneLockedElement(fromEl, isFocusedFormEl) {
       if (!fromEl.hasAttribute(PHX_REF_SRC))
         return fromEl;
@@ -4276,11 +4740,13 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     copyNestedPrivateLock(fromEl, toEl) {
       if (this.undoRef === null || !dom_default.private(toEl, PHX_REF_LOCK))
-        return;
+        return false;
       dom_default.putPrivate(fromEl, PHX_REF_LOCK, dom_default.private(toEl, PHX_REF_LOCK));
-    }
-    indexOf(parent, child) {
-      return Array.from(parent.children).indexOf(child);
+      if (!fromEl.hasAttribute(PHX_REF_LOCK)) {
+        fromEl.setAttribute(PHX_REF_LOCK, toEl.getAttribute(PHX_REF_LOCK));
+        fromEl.setAttribute(PHX_REF_SRC, toEl.getAttribute(PHX_REF_SRC));
+      }
+      return true;
     }
     teleport(el, morph) {
       const targetSelector = el.getAttribute(PHX_PORTAL);
@@ -4307,12 +4773,15 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         }
         portalTarget = existing;
       } else {
-        portalTarget = document.createElement(toTeleport.tagName);
+        portalTarget = document.createElementNS(
+          toTeleport.namespaceURI,
+          toTeleport.localName
+        );
         portalContainer.appendChild(portalTarget);
       }
       toTeleport.setAttribute(PHX_TELEPORTED_REF, this.view.id);
       toTeleport.setAttribute(PHX_TELEPORTED_SRC, el.id);
-      morph(portalTarget, toTeleport, true);
+      morph(portalTarget, toTeleport.cloneNode(true), true);
       toTeleport.removeAttribute(PHX_TELEPORTED_REF);
       toTeleport.removeAttribute(PHX_TELEPORTED_SRC);
       this.view.pushPortalElementId(toTeleport.id);
@@ -4332,7 +4801,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         script.nonce = nonce;
       }
       el.replaceWith(script);
-      el = script;
+      return script;
     }
   };
   var VOID_TAGS = /* @__PURE__ */ new Set([
@@ -4355,8 +4824,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
   ]);
   var quoteChars = /* @__PURE__ */ new Set(["'", '"']);
   var modifyRoot = (html, attrs, clearInnerHTML) => {
-    let i = 0;
-    let insideComment = false;
+    let i;
+    let insideComment;
     let beforeTag, afterTag, tag, tagNameEndsAt, id, newHTML;
     const lookahead = html.match(/^(\s*(?:<!--.*?-->\s*)*)<([^\s\/>]+)/);
     if (lookahead === null) {
@@ -4424,6 +4893,152 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     return [newHTML, beforeTag, afterTag];
   };
+  var RenderingBuffer = class {
+    constructor(_preMerge, _cid) {
+      this.html = "";
+      this.pending = [];
+    }
+    /**
+     * Characters written so far, counting what an open root was split off from.
+     * A buffer that records positions brackets spans with this.
+     *
+     * Summed on read rather than tracked on write: only a buffer that records
+     * positions ever asks, and tracking it charged every render that never does.
+     * Roots nest shallowly, so the walk is short.
+     */
+    get length() {
+      let total = this.html.length;
+      for (let i = 0; i < this.pending.length; i++) {
+        total += this.pending[i].length;
+      }
+      return total;
+    }
+    write(str) {
+      this.html += str;
+    }
+    toString() {
+      return this.html;
+    }
+    /**
+     * Brackets a root element: everything written in between is a single
+     * element, `attrs` are added to its start tag, and `clearInnerHTML`
+     * additionally discards its contents (LiveView skips re-rendering a root
+     * that did not change and reuses what is already in the DOM).
+     *
+     * The default isolates the element so it can rewrite it without touching
+     * what came before. A buffer that records positions overrides both, keeping
+     * it continuous and applying its edits at the end instead; `length` stays
+     * continuous across the pair either way.
+     */
+    beginRoot() {
+      this.pending.push(this.html);
+      this.html = "";
+    }
+    endRoot(attrs, clearInnerHTML) {
+      const [root, before, after] = modifyRoot(this.html, attrs, clearInnerHTML);
+      this.html = this.pending.pop() + before + root + after;
+    }
+    /**
+     * Brackets the dynamic at `statics[index]` of `node`. Called around every
+     * dynamic of every render, so the default has to be cheap; see
+     * {@link ReportingBuffer} for what a buffer can do with it.
+     */
+    enter(_node, _index, _statics) {
+    }
+    exit() {
+    }
+    /**
+     * Brackets one entry of a keyed comprehension. Entries hold dynamics without
+     * being one themselves, so they are opened separately from `enter`.
+     */
+    beginKeyedEntry(_index) {
+    }
+    endKeyedEntry() {
+    }
+  };
+  var ALL_CHANGED = Symbol("all changed");
+  var ReportingBuffer = class extends RenderingBuffer {
+    constructor(preMerge, cid) {
+      super(preMerge, cid);
+      this.frames = [];
+      this.cursors = [];
+      this.diff = this.cursorFor(preMerge, cid);
+    }
+    // Cloning is not optional: the merge adopts diff subtrees into the rendered
+    // tree and then mutates them. The copy is shared by every buffer of the
+    // render that follows, so nothing here may consume it.
+    static preMerge(diff) {
+      return deepClone(diff);
+    }
+    cursorFor(preMerge, cid) {
+      if (!preMerge) {
+        return void 0;
+      } else if (cid === null) {
+        return preMerge;
+      } else {
+        return preMerge[COMPONENTS] && preMerge[COMPONENTS][cid];
+      }
+    }
+    /**
+     * Called around every dynamic in the tree. A change is reported at every
+     * level, so a dynamic containing a changed one is itself reported as
+     * changed; a buffer that wants to attribute a change to the innermost thing
+     * that changed applies that policy itself, walking `frames`.
+     */
+    onEnter(_frame) {
+    }
+    onExit(_frame) {
+    }
+    /** Where in the diff the renderer currently is. */
+    currentDiff() {
+      return this.cursors.length > 0 ? this.cursors[this.cursors.length - 1] : this.diff;
+    }
+    enter(node, index, statics) {
+      const diff = this.diffFor(this.currentDiff(), index);
+      const frame = {
+        node,
+        index,
+        statics,
+        changed: diff !== void 0
+      };
+      this.cursors.push(diff);
+      this.frames.push(frame);
+      this.onEnter(frame);
+    }
+    exit() {
+      this.cursors.pop();
+      this.onExit(this.frames.pop());
+    }
+    beginKeyedEntry(index) {
+      this.cursors.push(this.keyedEntry(this.currentDiff(), index));
+    }
+    endKeyedEntry() {
+      this.cursors.pop();
+    }
+    keyedEntry(diffNode, index) {
+      const keyed = this.diffFor(diffNode, KEYED);
+      if (keyed === ALL_CHANGED || keyed === void 0) {
+        return keyed;
+      }
+      const entry = keyed[index];
+      if (Array.isArray(entry)) {
+        return entry[1];
+      } else if (typeof entry === "number") {
+        return void 0;
+      } else {
+        return entry;
+      }
+    }
+    diffFor(diffNode, key) {
+      if (diffNode === void 0 || diffNode === null) {
+        return void 0;
+      } else if (diffNode === ALL_CHANGED || diffNode[STATIC] !== void 0) {
+        return ALL_CHANGED;
+      } else {
+        return diffNode[key];
+      }
+    }
+  };
   var Rendered = class {
     static extract(diff) {
       const { [REPLY]: reply, [EVENTS]: events, [TITLE]: title } = diff;
@@ -4432,11 +5047,17 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       delete diff[TITLE];
       return { diff, title, reply: reply || null, events: events || [] };
     }
-    constructor(viewId, rendered) {
+    // The buffer class is read afresh on every merge and every render rather
+    // than held, so one installed after this tree mounted still takes effect —
+    // for the parts of the page the next patch renders, and no sooner.
+    constructor(viewId, rendered, bufferClass = () => RenderingBuffer) {
       this.viewId = viewId;
       this.rendered = {};
       this.magicId = 0;
+      this.bufferClass = bufferClass;
+      this.initialMerge = true;
       this.mergeDiff(rendered);
+      this.initialMerge = false;
     }
     parentViewId() {
       return this.viewId;
@@ -4447,20 +5068,29 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         this.rendered[COMPONENTS],
         onlyCids,
         true,
-        {}
+        {},
+        null
       );
       return { buffer: str, streams };
     }
-    recursiveToString(rendered, components = rendered[COMPONENTS], onlyCids, changeTracking, rootAttrs) {
+    // cid identifies the subtree being rendered to the buffer: null for the root
+    // tree, a component id otherwise.
+    recursiveToString(rendered, components = rendered[COMPONENTS], onlyCids, changeTracking, rootAttrs, cid) {
       onlyCids = onlyCids ? new Set(onlyCids) : null;
+      const bufferClass = this.bufferClass();
+      const [mergedBy, preMerge] = this.bufferPreMerge;
+      const buffer = new bufferClass(
+        mergedBy === bufferClass ? preMerge : void 0,
+        cid
+      );
       const output = {
-        buffer: "",
+        buffer,
         components,
         onlyCids,
         streams: /* @__PURE__ */ new Set()
       };
       this.toOutputBuffer(rendered, null, output, changeTracking, rootAttrs);
-      return { buffer: output.buffer, streams: output.streams };
+      return { buffer: buffer.toString(), streams: output.streams };
     }
     componentCIDs(diff) {
       return Object.keys(diff[COMPONENTS] || {}).map((i) => parseInt(i));
@@ -4480,6 +5110,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
     }
     mergeDiff(diff) {
+      const bufferClass = this.bufferClass();
+      this.bufferPreMerge = [
+        bufferClass,
+        !this.initialMerge && bufferClass.preMerge ? bufferClass.preMerge(diff) : void 0
+      ];
       const newc = diff[COMPONENTS];
       const cache = {};
       delete diff[COMPONENTS];
@@ -4546,17 +5181,13 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
     }
     clone(diff) {
-      if ("structuredClone" in window) {
-        return structuredClone(diff);
-      } else {
-        return JSON.parse(JSON.stringify(diff));
-      }
+      return deepClone(diff);
     }
     // keyed comprehensions
     mergeKeyed(target, source) {
-      const clonedTarget = this.clone(target);
+      const clonedTarget = source[KEYED][KEYED_MOVED] && this.clone(target);
       Object.entries(source[KEYED]).forEach(([i, entry]) => {
-        if (i === KEYED_COUNT) {
+        if (i === KEYED_COUNT || i === KEYED_MOVED) {
           return;
         }
         if (Array.isArray(entry)) {
@@ -4599,6 +5230,9 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       if (source[KEYED]) {
         merged = this.clone(target);
         this.mergeKeyed(merged, source);
+        if (pruneMagicId) {
+          this.pruneInternalIds(merged);
+        }
       } else {
         merged = { ...target, ...source };
         for (const key in merged) {
@@ -4612,12 +5246,27 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         }
       }
       if (pruneMagicId) {
-        delete merged.magicId;
-        delete merged.newRender;
+        this.deleteInternalIds(merged);
       } else if (target[ROOT]) {
         merged.newRender = true;
       }
       return merged;
+    }
+    // A component sharing statics with another cid is cloned from that cid's
+    // tree, which would otherwise carry that cid's magic IDs along. They identify
+    // the node they came from, so a duplicate would be wrong for as long as the
+    // clone lives.
+    pruneInternalIds(rendered) {
+      for (const key in rendered) {
+        if (isObject(rendered[key])) {
+          this.pruneInternalIds(rendered[key]);
+        }
+      }
+      this.deleteInternalIds(rendered);
+    }
+    deleteInternalIds(rendered) {
+      delete rendered.magicId;
+      delete rendered.newRender;
     }
     componentToString(cid) {
       const { buffer: str, streams } = this.recursiveCIDToString(
@@ -4669,19 +5318,14 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       statics = this.templateStatic(statics, templates);
       rendered[STATIC] = statics;
       const isRoot = rendered[ROOT];
-      const prevBuffer = output.buffer;
       if (isRoot) {
-        output.buffer = "";
+        output.buffer.beginRoot();
       }
       if (changeTracking && isRoot && !rendered.magicId) {
         rendered.newRender = true;
         rendered.magicId = this.nextMagicID();
       }
-      output.buffer += statics[0];
-      for (let i = 1; i < statics.length; i++) {
-        this.dynamicToBuffer(rendered[i - 1], templates, output, changeTracking);
-        output.buffer += statics[i];
-      }
+      this.dynamicsToBuffer(rendered, statics, templates, output, changeTracking);
       if (isRoot) {
         let skip = false;
         let attrs;
@@ -4694,14 +5338,27 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         if (skip) {
           attrs[PHX_SKIP] = true;
         }
-        const [newRoot, commentBefore, commentAfter] = modifyRoot(
-          output.buffer,
-          attrs,
-          skip
-        );
+        output.buffer.endRoot(attrs, skip);
         rendered.newRender = false;
-        output.buffer = prevBuffer + commentBefore + newRoot + commentAfter;
       }
+    }
+    // Emits `statics` interleaved with the dynamics held on `node`, which is
+    // either a rendered struct or a single entry of a keyed comprehension.
+    //
+    // Every dynamic is opened and closed on the buffer, whether or not the buffer
+    // does anything with it. Skipping that for buffers that do not care was worth
+    // ~4-6% of render on component-heavy trees and nothing on any other shape,
+    // which is under 1% of a patch once the DOM work around it is counted — not
+    // worth a capability flag a buffer can forget to set.
+    dynamicsToBuffer(node, statics, templates, output, changeTracking) {
+      const buffer = output.buffer;
+      for (let i = 0; i < statics.length - 1; i++) {
+        buffer.write(statics[i]);
+        buffer.enter(node, i, statics);
+        this.dynamicToBuffer(node[i], templates, output, changeTracking);
+        buffer.exit();
+      }
+      buffer.write(statics[statics.length - 1]);
     }
     comprehensionToBuffer(rendered, templates, output, changeTracking) {
       const keyedTemplates = templates || rendered[TEMPLATES];
@@ -4709,21 +5366,20 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       rendered[STATIC] = statics;
       delete rendered[TEMPLATES];
       for (let i = 0; i < rendered[KEYED][KEYED_COUNT]; i++) {
-        output.buffer += statics[0];
-        for (let j = 1; j < statics.length; j++) {
-          this.dynamicToBuffer(
-            rendered[KEYED][i][j - 1],
-            keyedTemplates,
-            output,
-            changeTracking
-          );
-          output.buffer += statics[j];
-        }
+        output.buffer.beginKeyedEntry(i);
+        this.dynamicsToBuffer(
+          rendered[KEYED][i],
+          statics,
+          keyedTemplates,
+          output,
+          changeTracking
+        );
+        output.buffer.endKeyedEntry();
       }
       if (rendered[STREAM]) {
         const stream = rendered[STREAM];
-        const [_ref, _inserts, deleteIds, reset] = stream || [null, {}, [], null];
-        if (stream !== void 0 && (rendered[KEYED][KEYED_COUNT] > 0 || deleteIds.length > 0 || reset)) {
+        const [_ref, _inserts, deleteIds, reset] = stream;
+        if (rendered[KEYED][KEYED_COUNT] > 0 || deleteIds.length > 0 || reset) {
           delete rendered[STREAM];
           rendered[KEYED] = {
             [KEYED_COUNT]: 0
@@ -4739,30 +5395,48 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           rendered,
           output.onlyCids
         );
-        output.buffer += str;
-        output.streams = /* @__PURE__ */ new Set([...output.streams, ...streams]);
+        output.buffer.write(str);
+        for (const s of streams) {
+          output.streams.add(s);
+        }
       } else if (isObject(rendered)) {
         this.toOutputBuffer(rendered, templates, output, changeTracking, {});
       } else {
-        output.buffer += rendered;
+        output.buffer.write(rendered);
       }
     }
     recursiveCIDToString(components, cid, onlyCids) {
-      const component = components[cid] || logError(`no component for CID ${cid}`, components);
-      const attrs = { [PHX_COMPONENT]: cid, [PHX_VIEW_REF]: this.viewId };
-      const skip = onlyCids && !onlyCids.has(cid);
-      component.newRender = !skip;
-      component.magicId = `c${cid}-${this.parentViewId()}`;
-      const changeTracking = !component.reset;
-      const { buffer: html, streams } = this.recursiveToString(
-        component,
-        components,
-        onlyCids,
-        changeTracking,
-        attrs
-      );
-      delete component.reset;
-      return { buffer: html, streams };
+      if (components[cid]) {
+        const component = components[cid];
+        const attrs = { [PHX_COMPONENT]: cid, [PHX_VIEW_REF]: this.viewId };
+        const skip = onlyCids && !onlyCids.has(cid);
+        component.newRender = !skip;
+        component.magicId = `c${cid}-${this.parentViewId()}`;
+        const changeTracking = !component.reset;
+        const { buffer: html, streams } = this.recursiveToString(
+          component,
+          components,
+          onlyCids,
+          changeTracking,
+          attrs,
+          cid
+        );
+        delete component.reset;
+        return { buffer: html, streams };
+      } else {
+        logError(
+          "render.missing-component",
+          `no component for CID ${cid}`,
+          {
+            cid,
+            components
+          },
+          { viewId: this.viewId, attribution: "internal" }
+        );
+        throw new Error(
+          "Cannot continue render due to missing component: " + cid
+        );
+      }
     }
   };
   var focusStack = [];
@@ -4899,30 +5573,49 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       );
     },
     exec_focus(e, eventType, phxEvent, view, sourceEl, el) {
-      aria_default.attemptFocus(el);
-      window.requestAnimationFrame(() => {
-        window.requestAnimationFrame(() => aria_default.attemptFocus(el));
-      });
+      this.focusWithRetry(() => aria_default.attemptFocus(el));
     },
     exec_focus_first(e, eventType, phxEvent, view, sourceEl, el) {
-      aria_default.focusFirstInteractive(el) || aria_default.focusFirst(el);
-      window.requestAnimationFrame(() => {
-        window.requestAnimationFrame(
-          () => aria_default.focusFirstInteractive(el) || aria_default.focusFirst(el)
-        );
-      });
+      this.focusWithRetry(
+        () => aria_default.focusFirstInteractive(el) || aria_default.focusFirst(el)
+      );
     },
     exec_push_focus(e, eventType, phxEvent, view, sourceEl, el) {
-      focusStack.push(el || sourceEl);
-    },
-    exec_pop_focus(_e, _eventType, _phxEvent, _view, _sourceEl, _el) {
-      const el = focusStack.pop();
-      if (el) {
-        el.focus();
-        window.requestAnimationFrame(() => {
-          window.requestAnimationFrame(() => el.focus());
-        });
+      if (view.isDestroyed()) {
+        return;
       }
+      focusStack.push({ el: el || sourceEl, view });
+    },
+    exec_pop_focus(_e, _eventType, _phxEvent, view, _sourceEl, _el) {
+      if (view.isDestroyed()) {
+        return;
+      }
+      const focusEntry = focusStack.pop();
+      if (focusEntry) {
+        const { el } = focusEntry;
+        this.focusWithRetry(() => el.focus());
+      }
+    },
+    focusWithRetry(callback) {
+      callback();
+      const activeElement = document.activeElement;
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          if (document.activeElement === activeElement) {
+            callback();
+          }
+        });
+      });
+    },
+    dropFocus(view) {
+      let dropped = 0;
+      for (let i = focusStack.length - 1; i >= 0; i--) {
+        if (focusStack[i].view === view) {
+          focusStack.splice(i, 1);
+          dropped++;
+        }
+      }
+      return dropped;
     },
     exec_add_class(e, eventType, phxEvent, view, sourceEl, el, { names, transition, time, blocking }) {
       this.addOrRemoveClasses(el, names, [], transition, time, view, blocking);
@@ -5013,7 +5706,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
     },
     toggle(eventType, view, el, display, ins, outs, time, blocking) {
-      time = time || default_transition_time;
+      time = time == null ? default_transition_time : time;
       const [inClasses, inStartClasses, inEndClasses] = ins || [[], [], []];
       const [outClasses, outStartClasses, outEndClasses] = outs || [[], [], []];
       if (inClasses.length > 0 || outClasses.length > 0) {
@@ -5143,7 +5836,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
     },
     addOrRemoveClasses(el, adds, removes, transition, time, view, blocking) {
-      time = time || default_transition_time;
+      time = time == null ? default_transition_time : time;
       const [transitionRun, transitionStart, transitionEnd] = transition || [
         [],
         [],
@@ -5346,10 +6039,10 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       },
       push(el, type, opts = {}) {
         liveSocket2.withinOwners(el, (view) => {
-          const data = opts.value || {};
-          delete opts.value;
+          const { value, ...rest } = opts;
+          const data = value || {};
           let e = new CustomEvent("phx:exec", { detail: { sourceElement: el } });
-          js_default.exec(e, eventType, type, view, el, ["push", { data, ...opts }]);
+          js_default.exec(e, eventType, type, view, el, ["push", { data, ...rest }]);
         });
       },
       navigate(href, opts = {}) {
@@ -5479,7 +6172,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     // Default lifecycle methods
     mounted() {
     }
-    beforeUpdate() {
+    beforeUpdate(_toEl) {
     }
     updated() {
     }
@@ -5499,8 +6192,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.updated();
     }
     /** @internal */
-    __beforeUpdate() {
-      this.beforeUpdate();
+    __beforeUpdate(toEl) {
+      this.beforeUpdate(toEl);
     }
     /** @internal */
     __destroyed() {
@@ -5516,8 +6209,10 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     /** @internal */
     __disconnected() {
-      this.__isDisconnected = true;
-      this.disconnected();
+      if (!this.__isDisconnected) {
+        this.__isDisconnected = true;
+        this.disconnected();
+      }
     }
     js() {
       return {
@@ -5538,9 +6233,10 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         return promise.then(({ reply }) => reply);
       }
       promise.then(
-        ({ reply, ref }) => onReply(reply, ref)
-      ).catch(() => {
-      });
+        ({ reply, ref }) => onReply(reply, ref),
+        () => {
+        }
+      );
     }
     pushEventTo(selectorOrTarget, event, payload, onReply) {
       if (onReply === void 0) {
@@ -5565,9 +6261,10 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         selectorOrTarget,
         (view, targetCtx) => {
           view.pushHookEvent(this.el, targetCtx, event, payload || {}).then(
-            ({ reply, ref }) => onReply(reply, ref)
-          ).catch(() => {
-          });
+            ({ reply, ref }) => onReply(reply, ref),
+            () => {
+            }
+          );
         }
       );
     }
@@ -5632,7 +6329,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.el = el;
       const boundView = dom_default.private(this.el, "view");
       if (boundView !== void 0 && boundView.isDead !== true) {
-        logError(
+        this.logError(
+          "view.duplicate-binding",
           `The DOM element for this view has already been bound to a view.
 
         An element can only ever be associated with a single view!
@@ -5640,7 +6338,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         This could happen if you're accidentally trying to render your root layout more than once.
         Ensure that the template set on the LiveView is different than the root layout.
       `,
-          { view: boundView }
+          { view: boundView },
+          { attribution: "app" }
         );
         throw new Error("Cannot bind multiple views to the same DOM element.");
       }
@@ -5654,6 +6353,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.disconnectedTimer = null;
       this.pendingDiffs = [];
       this.pendingForms = /* @__PURE__ */ new Set();
+      this.activeUploaders = /* @__PURE__ */ new Set();
+      this.destroyReports = /* @__PURE__ */ new Map();
       this.redirect = false;
       this.href = null;
       this.joinCount = this.parent ? this.parent.joinCount - 1 : 0;
@@ -5672,7 +6373,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.root.children[this.id] = {};
       this.formsForRecovery = {};
       this.channel = this.liveSocket.channel(`lv:${this.id}`, () => {
-        const url = this.href && this.expandURL(this.href);
+        const url = this.href && resolveURL(this.href);
         return {
           redirect: this.redirect ? url : void 0,
           url: this.redirect ? void 0 : url || void 0,
@@ -5721,9 +6422,12 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     destroy(callback = function() {
     }) {
+      js_default.dropFocus(this);
       this.destroyAllChildren();
       this.destroyPortalElements();
       this.destroyed = true;
+      this.activeUploaders.forEach((uploader) => uploader.cancel());
+      this.activeUploaders.clear();
       dom_default.deletePrivate(this.el, "view");
       delete this.root.children[this.id];
       if (this.parent) {
@@ -5737,7 +6441,13 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         }
       };
       dom_default.markPhxChildDestroyed(this.el);
-      this.log("destroyed", () => ["the child has been removed from the parent"]);
+      this.log(
+        "destroyed",
+        () => ["the child has been removed from the parent"],
+        {
+          code: "view.child-destroyed"
+        }
+      );
       this.channel.leave().receive("ok", onFinished).receive("error", onFinished).receive("timeout", onFinished);
     }
     setContainerClasses(...classes) {
@@ -5771,6 +6481,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     hideLoader() {
       this.loaderTimer != null && clearTimeout(this.loaderTimer);
       this.disconnectedTimer != null && clearTimeout(this.disconnectedTimer);
+      this.disconnectedTimer = null;
       this.setContainerClasses(PHX_CONNECTED_CLASS);
       this.execAll(this.binding("connected"));
     }
@@ -5779,8 +6490,14 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         this.viewHooks[id].__reconnected();
       }
     }
-    log(kind, msgCallback) {
-      this.liveSocket.log(this, kind, msgCallback);
+    log(kind, msgCallback, diagnostic) {
+      this.liveSocket.log(this, kind, msgCallback, diagnostic);
+    }
+    logError(code, message, metadata, context = { attribution: "unknown" }) {
+      logError(code, message, metadata, {
+        viewId: this.id ?? this.el.id,
+        ...context
+      });
     }
     transition(time, onStart, onDone = function() {
     }) {
@@ -5802,7 +6519,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       if (isCid(phxTarget)) {
         const target = dom_default.findComponent(this.id, phxTarget, dom);
         if (!target) {
-          logError(`no component found matching phx-target of ${phxTarget}`);
+          this.logError(
+            "event.missing-component-target",
+            `no component found matching phx-target of ${phxTarget}`,
+            { target: phxTarget }
+          );
         } else {
           callback(
             this,
@@ -5812,8 +6533,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       } else {
         const targets = Array.from(dom.querySelectorAll(phxTarget));
         if (targets.length === 0) {
-          logError(
-            `nothing found matching the phx-target selector "${phxTarget}"`
+          this.logError(
+            "event.missing-selector-target",
+            `nothing found matching the phx-target selector "${phxTarget}"`,
+            { target: phxTarget },
+            { attribution: "app" }
           );
         }
         targets.forEach(
@@ -5822,7 +6546,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
     }
     applyDiff(type, rawDiff, callback) {
-      this.log(type, () => ["", clone(rawDiff)]);
+      const clonedDiff = clone(rawDiff);
+      this.log(type, () => ["received diff", clonedDiff], {
+        code: `view.diff-${type}`,
+        metadata: () => ({ diff: clonedDiff })
+      });
       const { diff, reply, events, title } = Rendered.extract(rawDiff);
       const ev = events.reduce(
         (acc, args) => {
@@ -5861,12 +6589,16 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       if (this.root === this) {
         this.formsForRecovery = this.getFormsForRecovery();
       }
-      if (this.isMain() && window.history.state === null) {
-        browser_default.pushState("replace", {
-          type: "patch",
-          id: this.id,
-          position: this.liveSocket.currentHistoryPosition
-        });
+      if (this.isMain()) {
+        if (window.history.state === null) {
+          browser_default.pushState("replace", {
+            type: "patch",
+            id: this.id,
+            position: this.liveSocket.currentHistoryPosition
+          });
+        } else {
+          browser_default.updateCurrentState((state) => ({ ...state, id: this.id }));
+        }
       }
       if (liveview_version !== this.liveSocket.version()) {
         console.warn(
@@ -5882,7 +6614,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         CONSECUTIVE_RELOADS
       );
       this.applyDiff("mount", rendered, ({ diff, events }) => {
-        this.rendered = new Rendered(this.id, diff);
+        this.rendered = new Rendered(
+          this.id,
+          diff,
+          () => this.liveSocket.RenderingBuffer
+        );
         const [html, streams] = this.renderContainer(null, "join");
         this.dropPendingRefs();
         this.joinCount++;
@@ -6012,7 +6748,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       const hook = this.getHook(fromEl);
       const isIgnored = hook && dom_default.isIgnored(fromEl, this.binding(PHX_UPDATE));
       if (hook && !fromEl.isEqualNode(toEl) && !(isIgnored && isEqualObj(fromEl.dataset, toEl.dataset))) {
-        hook.__beforeUpdate();
+        hook.__beforeUpdate(toEl);
         return hook;
       }
     }
@@ -6034,6 +6770,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       const removedEls = [];
       let phxChildrenAdded = false;
       const updatedHookIds = /* @__PURE__ */ new Set();
+      const newHookIds = /* @__PURE__ */ new Set();
       this.liveSocket.triggerDOM("onPatchStart", [patch.targetContainer]);
       patch.afterAdded((el) => {
         this.liveSocket.triggerDOM("onNodeAdded", [el]);
@@ -6052,10 +6789,23 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           phxChildrenAdded = true;
         }
       });
+      const hookAttr = this.binding(PHX_HOOK);
+      const privateHookAttr = `data-phx-${PHX_HOOK}`;
       patch.beforeUpdated((fromEl, toEl) => {
         const hook = this.triggerBeforeUpdateHook(fromEl, toEl);
         if (hook) {
-          updatedHookIds.add(fromEl.id);
+          if (fromEl.hasAttribute(hookAttr) && fromEl.getAttribute(hookAttr) !== toEl.getAttribute(hookAttr)) {
+            this.destroyHook(hook);
+            if (toEl.getAttribute(hookAttr)) {
+              newHookIds.add(toEl.id);
+            }
+          } else {
+            updatedHookIds.add(fromEl.id);
+          }
+        } else if (toEl.id && toEl.getAttribute && !this.getHook(fromEl)) {
+          if (toEl.getAttribute(hookAttr) || toEl.getAttribute(privateHookAttr)) {
+            newHookIds.add(toEl.id);
+          }
         }
         js_default.onBeforeElUpdated(fromEl, toEl);
       });
@@ -6063,6 +6813,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         if (updatedHookIds.has(el.id)) {
           const hook = this.getHook(el);
           hook && hook.__updated();
+        } else if (newHookIds.has(el.id)) {
+          this.maybeAddNewHook(el);
         }
       });
       patch.afterDiscarded((el) => {
@@ -6110,10 +6862,13 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     maybeRecoverForms(html, callback) {
       const phxChange = this.binding("change");
       const oldForms = this.root.formsForRecovery;
+      if (Object.keys(oldForms).length === 0) {
+        return callback();
+      }
       const template = document.createElement("template");
       template.innerHTML = html;
       if (!template.content.firstElementChild) {
-        return;
+        return callback();
       }
       dom_default.all(template.content, `[${PHX_PORTAL}]`).forEach((portalTemplate) => {
         if (!(portalTemplate instanceof HTMLTemplateElement)) {
@@ -6142,7 +6897,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       if (formsToRecover.length === 0) {
         return callback();
       }
-      formsToRecover.forEach(([oldForm, newForm], i) => {
+      let formsRecovered = 0;
+      formsToRecover.forEach(([oldForm, newForm]) => {
         this.pendingForms.add(newForm.id);
         this.pushFormRecovery(
           oldForm,
@@ -6150,7 +6906,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           template.content.firstElementChild,
           () => {
             this.pendingForms.delete(newForm.id);
-            if (i === formsToRecover.length - 1) {
+            formsRecovered++;
+            if (formsRecovered === formsToRecover.length) {
               callback();
             }
           }
@@ -6214,7 +6971,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     update(diff, events, isPending = false) {
       if (this.isJoinPending() || this.liveSocket.hasPendingLink() && this.root.isMain()) {
         if (!isPending) {
-          this.pendingDiffs.push({ diff, events });
+          this.pendingDiffs.push({ diff, events, joinCount: this.joinCount });
         }
         return false;
       }
@@ -6276,7 +7033,12 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         if (ViewHook.deadHook(el)) {
           return;
         }
-        const hook = dom_default.getCustomElHook(el) || logError(`no hook found for custom element: ${el.id}`);
+        const hook = dom_default.getCustomElHook(el) || this.logError(
+          "hook.custom-element-missing-hook",
+          `no hook found for custom element: ${el.id}`,
+          { el },
+          { attribution: "app" }
+        );
         this.viewHooks[hookElId] = hook;
         hook.__attachView(this);
         return hook;
@@ -6290,9 +7052,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         const hookDefinition = this.liveSocket.getHookDefinition(hookName);
         if (hookDefinition) {
           if (!el.id) {
-            logError(
+            this.logError(
+              "hook.missing-id",
               `no DOM ID for hook "${hookName}". Hooks require a unique ID on each element.`,
-              el
+              { el, hookName },
+              { attribution: "app" }
             );
             return;
           }
@@ -6303,21 +7067,36 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             } else if (typeof hookDefinition === "object" && hookDefinition !== null) {
               hookInstance = new ViewHook(this, el, hookDefinition);
             } else {
-              logError(
+              this.logError(
+                "hook.invalid-definition",
                 `Invalid hook definition for "${hookName}". Expected a class extending ViewHook or an object definition.`,
-                el
+                { el, hookName },
+                { attribution: "app" }
               );
               return;
             }
           } catch (e) {
             const errorMessage = e instanceof Error ? e.message : String(e);
-            logError(`Failed to create hook "${hookName}": ${errorMessage}`, el);
+            this.logError(
+              "hook.creation-failed",
+              `Failed to create hook "${hookName}": ${errorMessage}`,
+              { el, hookName, error: e },
+              { attribution: "app" }
+            );
             return;
           }
           this.viewHooks[ViewHook.elementID(hookInstance.el)] = hookInstance;
           return hookInstance;
         } else if (hookName !== null) {
-          logError(`unknown hook found for "${hookName}"`, el);
+          this.logError(
+            "hook.unknown",
+            `unknown hook found for "${hookName}"`,
+            {
+              el,
+              hookName
+            },
+            { attribution: "app" }
+          );
         }
       }
     }
@@ -6329,7 +7108,20 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     applyPendingUpdates() {
       this.pendingDiffs = this.pendingDiffs.filter(
-        ({ diff, events }) => !this.update(diff, events, true)
+        ({ diff, events, joinCount }) => {
+          if (joinCount !== this.joinCount) {
+            this.log(
+              "update",
+              () => ["discarded diff from previous join", diff],
+              {
+                code: "view.stale-diff-discarded",
+                metadata: () => ({ joinCount, currentJoinCount: this.joinCount })
+              }
+            );
+            return false;
+          }
+          return !this.update(diff, events, true);
+        }
       );
       this.eachChild((child) => child.applyPendingUpdates());
     }
@@ -6341,7 +7133,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     onChannel(event, cb) {
       this.liveSocket.onChannel(this.channel, event, (resp) => {
-        if (this.isJoinPending()) {
+        if (this.isJoinPending() && !["redirect", "live_redirect"].includes(event)) {
           if (this.joinCount > 1) {
             this.pendingJoinOps.push(() => cb(resp));
           } else {
@@ -6376,7 +7168,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     onLiveRedirect(redir) {
       const { to, kind, flash } = redir;
-      const url = this.expandURL(to);
+      const url = resolveURL(to);
       const e = new CustomEvent("phx:server-navigate", {
         detail: { to, kind, flash }
       });
@@ -6384,11 +7176,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     onLivePatch(redir) {
       const { to, kind } = redir;
-      this.href = this.expandURL(to);
+      this.href = resolveURL(to);
       this.liveSocket.historyPatch(to, kind);
-    }
-    expandURL(to) {
-      return to.startsWith("/") ? `${window.location.protocol}//${window.location.host}${to}` : to;
     }
     onRedirect({
       to,
@@ -6428,20 +7217,38 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         this.liveSocket.dispatchEvents(resp.events);
       }
       if (resp.reason === "reload") {
-        this.log("error", () => [
-          `failed mount with ${resp.status}. Falling back to page reload`,
-          resp
-        ]);
+        this.log(
+          "error",
+          () => [
+            `failed mount with ${resp.status}. Falling back to page reload`,
+            resp
+          ],
+          {
+            code: "view.mount-reload",
+            level: "error",
+            metadata: () => ({ status: resp.status }),
+            context: { attribution: "app" }
+          }
+        );
         this.onRedirect({
           to: this.liveSocket.main.href,
           reloadToken: resp.token
         });
         return;
       } else if (resp.reason === "unauthorized" || resp.reason === "stale") {
-        this.log("error", () => [
-          "unauthorized live_redirect. Falling back to page request",
-          resp
-        ]);
+        this.log(
+          "error",
+          () => [
+            "unauthorized live_redirect. Falling back to page request",
+            resp
+          ],
+          {
+            code: "view.unauthorized-live-redirect",
+            level: "error",
+            metadata: () => ({ reason: resp.reason }),
+            context: { attribution: "app" }
+          }
+        );
         this.onRedirect({ to: this.liveSocket.main.href, flash: this.flash });
         return;
       }
@@ -6455,7 +7262,18 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       if (resp.live_redirect) {
         return this.onLiveRedirect(resp.live_redirect);
       }
-      this.log("error", () => ["unable to join", resp]);
+      const timedOut = resp.reason === "timeout";
+      const attribution = timedOut || resp.source === "transport" ? "network" : "app";
+      this.log(
+        "error",
+        () => [timedOut ? "join timed out" : "unable to join", resp],
+        {
+          code: timedOut ? "view.join-timeout" : "view.join-failed",
+          level: "error",
+          metadata: () => timedOut ? { error: resp } : { response: resp },
+          context: { attribution }
+        }
+      );
       if (this.isMain()) {
         this.displayError(
           [PHX_LOADING_CLASS, PHX_ERROR_CLASS, PHX_SERVER_ERROR_CLASS],
@@ -6470,11 +7288,23 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             [PHX_LOADING_CLASS, PHX_ERROR_CLASS, PHX_SERVER_ERROR_CLASS],
             { unstructuredError: resp, errorKind: "server" }
           );
-          this.log("error", () => [
-            `giving up trying to mount after ${MAX_CHILD_JOIN_ATTEMPTS} tries`,
-            resp
-          ]);
+          this.log(
+            "error",
+            () => [
+              `giving up trying to mount after ${MAX_CHILD_JOIN_ATTEMPTS} tries`,
+              resp
+            ],
+            {
+              code: "view.mount-attempts-exhausted",
+              level: "error",
+              metadata: () => ({
+                attempts: MAX_CHILD_JOIN_ATTEMPTS,
+                response: resp
+              })
+            }
+          );
           this.destroy();
+          return;
         }
         const trueChildEl = dom_default.byId(this.el.id);
         if (trueChildEl) {
@@ -6505,7 +7335,12 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     onError(reason) {
       this.onClose(reason);
       if (this.liveSocket.isConnected()) {
-        this.log("error", () => ["view crashed", reason]);
+        this.log("error", () => ["view crashed", reason], {
+          code: "view.crashed",
+          level: "error",
+          metadata: () => ({ reason }),
+          context: { attribution: "app" }
+        });
       }
       if (!this.liveSocket.isUnloaded()) {
         if (this.liveSocket.isConnected()) {
@@ -6532,7 +7367,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.delayedDisconnected();
     }
     delayedDisconnected() {
+      if (this.disconnectedTimer != null) {
+        return;
+      }
       this.disconnectedTimer = setTimeout(() => {
+        this.disconnectedTimer = null;
         this.execAll(this.binding("disconnected"));
       }, this.liveSocket.disconnectedTimeout);
     }
@@ -6554,7 +7393,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     pushWithReply(refGenerator, event, payload) {
       if (!this.isConnected()) {
-        return Promise.reject(new Error("no connection"));
+        return Promise.resolve({
+          type: "error",
+          error: "no connection",
+          context: { attribution: "network" }
+        });
       }
       const [ref, [el], opts] = refGenerator ? refGenerator({ payload }) : [null, [], {}];
       const oldJoinCount = this.joinCount;
@@ -6569,7 +7412,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       if (typeof payload.cid !== "number") {
         delete payload.cid;
       }
-      return new Promise((resolve, reject) => {
+      return new Promise((resolve) => {
         this.wrapPush(() => this.channel.push(event, payload, PUSH_TIMEOUT), {
           ok: (resp) => {
             if (ref !== null) {
@@ -6586,7 +7429,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
                 this.onLiveRedirect(resp.live_redirect);
               }
               onLoadingDone();
-              resolve({ resp, reply: hookReply, ref });
+              resolve({ type: "ok", resp, reply: hookReply, ref });
             };
             if (resp.diff) {
               this.liveSocket.requestDOMUpdate(() => {
@@ -6605,14 +7448,36 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               finish(null);
             }
           },
-          error: (reason) => reject(new Error(`failed with reason: ${JSON.stringify(reason)}`)),
+          error: (reason) => {
+            onLoadingDone();
+            resolve({
+              type: "error",
+              error: `failed with reason: ${JSON.stringify(reason)}`,
+              context: {
+                attribution: "app"
+              }
+            });
+          },
           timeout: () => {
-            reject(new Error("timeout"));
+            onLoadingDone();
+            resolve({
+              type: "error",
+              error: "push timeout",
+              context: { attribution: "network" }
+            });
             if (this.joinCount === oldJoinCount) {
               this.liveSocket.reloadWithJitter(this, () => {
-                this.log("timeout", () => [
-                  "received timeout while communicating with server. Falling back to hard refresh for recovery"
-                ]);
+                this.log(
+                  "timeout",
+                  () => [
+                    "received timeout while communicating with server. Falling back to hard refresh for recovery"
+                  ],
+                  {
+                    code: "view.push-timeout-recovery",
+                    level: "error",
+                    context: { attribution: "network" }
+                  }
+                );
               });
             }
           }
@@ -6733,7 +7598,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               lockEl.setAttribute(PHX_REF_LOCK, newRef);
               lockEl.setAttribute(PHX_REF_SRC, this.refSrc());
               lockEl.addEventListener(
-                `phx:lock-stop:${newRef}`,
+                `phx:undo-lock:${newRef}`,
                 () => resolve(detail),
                 { once: true }
               );
@@ -6813,11 +7678,18 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     pushHookEvent(el, targetCtx, event, payload) {
       if (!this.isConnected()) {
-        this.log("hook", () => [
-          "unable to push hook event. LiveView not connected",
-          event,
-          payload
-        ]);
+        this.log(
+          "hook",
+          () => [
+            "unable to push hook event. LiveView not connected",
+            { event, payload }
+          ],
+          {
+            code: "hook.push-disconnected",
+            metadata: () => ({ event, payload }),
+            context: { attribution: "network" }
+          }
+        );
         return Promise.reject(
           new Error("unable to push hook event. LiveView not connected")
         );
@@ -6831,9 +7703,12 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         event,
         value: payload,
         cid: this.closestComponentID(targetCtx)
-      }).then(
-        ({ resp: _resp, reply, ref }) => ({ reply, ref })
-      );
+      }).then((result) => {
+        if (result.type === "error") {
+          throw new Error("Failed to push hook event: " + result.error);
+        }
+        return { reply: result.reply, ref: result.ref };
+      });
     }
     extractMeta(el, meta, value) {
       const prefix = this.binding("value-");
@@ -6950,7 +7825,23 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           value: this.extractMeta(el, meta, opts.value),
           cid: this.targetComponentID(el, targetCtx, opts)
         }
-      ).then(({ reply }) => onReply && onReply(reply)).catch((error) => logError("Failed to push event", error));
+      ).then((result) => {
+        if (result.type === "ok") {
+          onReply && onReply(result.reply);
+        } else {
+          this.logError(
+            "event.push-failed",
+            "Failed to push event",
+            {
+              error: result.error,
+              type,
+              phxEvent,
+              el
+            },
+            result.context
+          );
+        }
+      });
     }
     pushFileProgress(fileEl, entryRef, progress, onReply = function() {
     }) {
@@ -6961,7 +7852,18 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           entry_ref: entryRef,
           progress,
           cid: view.targetComponentID(fileEl.form, targetCtx)
-        }).then(() => onReply()).catch((error) => logError("Failed to push file progress", error));
+        }).then((result) => {
+          if (result.type === "ok") {
+            onReply();
+          } else {
+            view.logError(
+              "upload.progress-push-failed",
+              "Failed to push file progress",
+              { error: result.error, fileEl, entryRef, progress },
+              result.context
+            );
+          }
+        });
       });
     }
     pushInput(inputEl, targetCtx, forceCid, phxEvent, opts, callback) {
@@ -7013,36 +7915,50 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         uploads,
         cid
       };
-      this.pushWithReply(refGenerator, "event", event).then(({ resp }) => {
-        if (dom_default.isUploadInput(inputEl) && dom_default.isAutoUpload(inputEl)) {
-          ElementRef.onUnlock(inputEl, () => {
-            if (LiveUploader.filesAwaitingPreflight(inputEl).length > 0) {
-              const [ref, _els] = refGenerator();
-              this.undoRefs(ref, phxEvent, [inputEl.form]);
-              this.uploadFiles(
-                inputEl.form,
-                phxEvent,
-                targetCtx,
-                ref,
-                cid,
-                (_uploads) => {
-                  callback && callback(resp);
-                  this.triggerAwaitingSubmit(inputEl.form, phxEvent);
-                  this.undoRefs(ref, phxEvent);
-                }
-              );
-            }
-          });
+      this.pushWithReply(refGenerator, "event", event).then((result) => {
+        if (result.type === "ok") {
+          if (dom_default.isUploadInput(inputEl) && dom_default.isAutoUpload(inputEl)) {
+            ElementRef.onUnlock(inputEl, () => {
+              if (LiveUploader.filesAwaitingPreflight(inputEl).length > 0) {
+                const [ref, _els] = refGenerator();
+                this.undoRefs(ref, phxEvent, [inputEl.form]);
+                this.uploadFiles(
+                  inputEl.form,
+                  phxEvent,
+                  targetCtx,
+                  (_uploads) => {
+                    callback && callback(result.resp);
+                    this.triggerAwaitingSubmit(inputEl.form);
+                    this.undoRefs(ref, phxEvent);
+                  },
+                  // the change event itself was delivered, so there is no
+                  // submit to report; only release the form
+                  () => this.undoRefs(ref, phxEvent)
+                );
+              }
+            });
+          } else {
+            callback && callback(result.resp);
+          }
         } else {
-          callback && callback(resp);
+          this.logError(
+            "event.input-push-failed",
+            "Failed to push input event",
+            {
+              error: result.error,
+              inputEl,
+              phxEvent
+            },
+            result.context
+          );
         }
-      }).catch((error) => logError("Failed to push input event", error));
+      });
     }
-    triggerAwaitingSubmit(formEl, phxEvent) {
+    triggerAwaitingSubmit(formEl) {
       const awaitingSubmit = this.getScheduledSubmit(formEl);
       if (awaitingSubmit) {
         const [_el, _ref, _opts, callback] = awaitingSubmit;
-        this.cancelSubmit(formEl, phxEvent);
+        this.cancelSubmit(formEl);
         callback();
       }
     }
@@ -7051,16 +7967,53 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         ([el, _ref, _opts, _callback]) => el.isSameNode(formEl)
       );
     }
-    scheduleSubmit(formEl, ref, opts, callback) {
+    scheduleSubmit(formEl, ref, opts, callback, phxEvent) {
       if (this.getScheduledSubmit(formEl)) {
         return true;
       }
-      this.formSubmits.push([formEl, ref, opts, callback]);
+      this.formSubmits.push([formEl, ref, opts, callback, phxEvent]);
     }
-    cancelSubmit(formEl, phxEvent) {
+    // a submit is intentionally dropped when its uploads cannot complete, but
+    // without a signal the click looks like a no-op to the developer, so we
+    // emit a debug diagnostic naming the uploads and why the submit was not sent
+    logBlockedSubmit(formEl, phxEvent, reason, inputs, scheduled = false) {
+      const uploads = inputs.map((input) => input.name);
+      const what = scheduled ? `scheduled ${phxEvent}` : phxEvent;
+      this.log(
+        "upload",
+        () => [
+          `${what} not sent (${reason}): ${uploads.join(", ")}`,
+          { reason, uploads }
+        ],
+        {
+          code: "upload.submit-blocked",
+          metadata: () => ({
+            event: phxEvent,
+            reason,
+            uploads,
+            scheduled,
+            formEl
+          })
+        }
+      );
+    }
+    // cancels the submit scheduled while uploads were in progress, if any, and
+    // undoes its refs. `blocked` says why the submit is dropped for good; it is
+    // omitted when the scheduled submit is dequeued to be sent (see
+    // triggerAwaitingSubmit)
+    cancelSubmit(formEl, blocked) {
       this.formSubmits = this.formSubmits.filter(
-        ([el, ref, _opts, _callback]) => {
+        ([el, ref, _opts, _callback, phxEvent]) => {
           if (el.isSameNode(formEl)) {
+            if (blocked) {
+              this.logBlockedSubmit(
+                formEl,
+                phxEvent,
+                blocked.reason,
+                blocked.inputs,
+                true
+              );
+            }
             this.undoRefs(ref, phxEvent);
             return false;
           } else {
@@ -7117,7 +8070,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       });
       dom_default.putPrivate(formEl, "submitter", submitter);
       const cid = this.targetComponentID(formEl, targetCtx);
-      if (LiveUploader.hasUploadsInProgress(formEl)) {
+      const inputsWithErrors = LiveUploader.inputsWithUploadErrors(formEl);
+      if (inputsWithErrors.length > 0) {
+        this.logBlockedSubmit(formEl, phxEvent, "entry-errors", inputsWithErrors);
+        return this.cancelSubmit(formEl);
+      } else if (LiveUploader.hasUploadsInProgress(formEl)) {
         const [ref, _els] = refGenerator();
         const push = () => this.pushFormSubmit(
           formEl,
@@ -7127,24 +8084,50 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           opts,
           onReply
         );
-        return this.scheduleSubmit(formEl, ref, opts, push);
+        return this.scheduleSubmit(formEl, ref, opts, push, phxEvent);
       } else if (LiveUploader.inputsAwaitingPreflight(formEl).length > 0) {
         const [ref, els] = refGenerator();
         const proxyRefGen = () => [ref, els, opts];
-        this.uploadFiles(formEl, phxEvent, targetCtx, ref, cid, (_uploads) => {
-          if (LiveUploader.inputsAwaitingPreflight(formEl).length > 0) {
-            return this.undoRefs(ref, phxEvent);
-          }
-          const meta = this.extractMeta(formEl, {}, opts.value);
-          const formData = this.serializeForm(formEl, { submitter });
-          this.pushWithReply(proxyRefGen, "event", {
-            type: "form",
-            event: phxEvent,
-            value: formData,
-            meta,
-            cid
-          }).then(({ resp }) => onReply(resp)).catch((error) => logError("Failed to push form submit", error));
-        });
+        const onBlocked = (reason, inputs) => {
+          this.logBlockedSubmit(formEl, phxEvent, reason, inputs);
+          this.undoRefs(ref, phxEvent);
+        };
+        this.uploadFiles(
+          formEl,
+          phxEvent,
+          targetCtx,
+          (_uploads) => {
+            const awaitingPreflight = LiveUploader.inputsAwaitingPreflight(formEl);
+            if (awaitingPreflight.length > 0) {
+              return onBlocked("awaiting-preflight", awaitingPreflight);
+            }
+            const meta = this.extractMeta(formEl, {}, opts.value);
+            const formData = this.serializeForm(formEl, { submitter });
+            this.pushWithReply(proxyRefGen, "event", {
+              type: "form",
+              event: phxEvent,
+              value: formData,
+              meta,
+              cid
+            }).then((result) => {
+              if (result.type === "ok") {
+                onReply(result.resp);
+              } else {
+                this.logError(
+                  "event.submit-push-failed",
+                  "Failed to push form submit",
+                  {
+                    error: result.error,
+                    phxEvent,
+                    formEl
+                  },
+                  result.context
+                );
+              }
+            });
+          },
+          onBlocked
+        );
       } else if (!(formEl.hasAttribute(PHX_REF_SRC) && formEl.classList.contains("phx-submit-loading"))) {
         const meta = this.extractMeta(formEl, {}, opts.value);
         const formData = this.serializeForm(formEl, { submitter });
@@ -7154,23 +8137,68 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           value: formData,
           meta,
           cid
-        }).then(({ resp }) => onReply(resp)).catch((error) => logError("Failed to push form submit", error));
+        }).then((result) => {
+          if (result.type === "ok") {
+            onReply(result.resp);
+          } else {
+            this.logError(
+              "event.submit-push-failed",
+              "Failed to push form submit",
+              {
+                error: result.error,
+                phxEvent,
+                formEl
+              },
+              result.context
+            );
+          }
+        });
       }
     }
-    uploadFiles(formEl, phxEvent, targetCtx, ref, cid, onComplete) {
+    // onComplete is called once the uploads of every input are done; onBlocked
+    // is called instead when a preflight was rejected or failed, or an upload
+    // failed, with the reason and the inputs involved. The caller is responsible
+    // for releasing the form. When inputs are blocked for different reasons, the
+    // first reason seen is reported with its inputs; the others have their own
+    // logs.
+    uploadFiles(formEl, phxEvent, targetCtx, onComplete, onBlocked) {
       const joinCountAtUpload = this.joinCount;
       const inputEls = LiveUploader.activeFileInputs(formEl);
       let numFileInputsInProgress = inputEls.length;
+      const blocked = [];
+      const inputBlocked = (reason, inputEl) => {
+        const group = blocked.find((b) => b.reason === reason);
+        if (group) {
+          group.inputs.push(inputEl);
+        } else {
+          blocked.push({ reason, inputs: [inputEl] });
+        }
+      };
+      const inputDone = () => {
+        numFileInputsInProgress--;
+        if (numFileInputsInProgress > 0) {
+          return;
+        }
+        if (blocked.length > 0) {
+          this.cancelSubmit(formEl, blocked[0]);
+          onBlocked(blocked[0].reason, blocked[0].inputs);
+        } else {
+          onComplete();
+        }
+      };
       inputEls.forEach((inputEl) => {
         const uploader = new LiveUploader(inputEl, this, () => {
-          numFileInputsInProgress--;
-          if (numFileInputsInProgress === 0) {
-            onComplete();
+          this.activeUploaders.delete(uploader);
+          if (uploader.entries().some((entry) => entry.isErrored())) {
+            inputBlocked("upload-failed", inputEl);
           }
+          inputDone();
         });
+        this.activeUploaders.add(uploader);
         const entries = uploader.entries().map((entry) => entry.toPreflightPayload());
         if (entries.length === 0) {
-          numFileInputsInProgress--;
+          this.activeUploaders.delete(uploader);
+          inputDone();
           return;
         }
         const payload = {
@@ -7178,35 +8206,60 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           entries,
           cid: this.targetComponentID(inputEl.form, targetCtx)
         };
-        this.log("upload", () => ["sending preflight request", payload]);
-        this.pushWithReply(null, "allow_upload", payload).then(({ resp }) => {
-          this.log("upload", () => ["got preflight response", resp]);
-          uploader.entries().forEach((entry) => {
-            if (resp.entries && !resp.entries[entry.ref]) {
-              this.handleFailedEntryPreflight(
-                entry.ref,
-                "failed preflight",
-                uploader
-              );
-            }
-          });
-          if (resp.error || Object.keys(resp.entries).length === 0) {
-            this.undoRefs(ref, phxEvent);
-            const errors = resp.error || [];
-            errors.map(([entry_ref, reason]) => {
-              this.handleFailedEntryPreflight(entry_ref, reason, uploader);
+        this.log("upload", () => ["sending preflight request", payload], {
+          code: "upload.preflight-request",
+          metadata: () => ({ payload })
+        });
+        this.pushWithReply(null, "allow_upload", payload).then((result) => {
+          if (result.type === "ok") {
+            this.log("upload", () => ["got preflight response", result.resp], {
+              code: "upload.preflight-response",
+              metadata: () => ({ response: result.resp })
             });
-          } else {
-            const onError = (callback) => {
-              this.channel.onError(() => {
-                if (this.joinCount === joinCountAtUpload) {
-                  callback();
-                }
+            uploader.entries().forEach((entry) => {
+              if (result.resp.entries && !result.resp.entries[entry.ref]) {
+                this.handleFailedEntryPreflight(
+                  entry.ref,
+                  "failed preflight",
+                  uploader
+                );
+              }
+            });
+            if (result.resp.error || Object.keys(result.resp.entries).length === 0) {
+              const errors = result.resp.error || [];
+              errors.map(([entry_ref, reason]) => {
+                this.handleFailedEntryPreflight(entry_ref, reason, uploader);
               });
-            };
-            uploader.initAdapterUpload(resp, onError, this.liveSocket);
+              this.activeUploaders.delete(uploader);
+              inputBlocked("preflight-rejected", inputEl);
+              inputDone();
+            } else {
+              const onError = (callback) => {
+                this.channel.onError(() => {
+                  if (this.joinCount === joinCountAtUpload) {
+                    callback();
+                  }
+                });
+              };
+              uploader.initAdapterUpload(result.resp, onError, this.liveSocket);
+            }
+          } else {
+            uploader.cancel();
+            this.activeUploaders.delete(uploader);
+            this.logError(
+              "upload.push-failed",
+              "Failed to push upload",
+              {
+                error: result.error,
+                phxEvent,
+                formEl
+              },
+              result.context
+            );
+            inputBlocked("preflight-failed", inputEl);
+            inputDone();
           }
-        }).catch((error) => logError("Failed to push upload", error));
+        });
       });
     }
     handleFailedEntryPreflight(uploadRef, reason, uploader) {
@@ -7218,7 +8271,10 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       } else {
         uploader.entries().map((entry) => entry.cancel());
       }
-      this.log("upload", () => [`error for entry ${uploadRef}`, reason]);
+      this.log("upload", () => [`error for entry ${uploadRef}`, reason], {
+        code: "upload.preflight-rejected",
+        metadata: () => ({ uploadRef, reason })
+      });
     }
     dispatchUploads(targetCtx, name, filesOrBlobs) {
       const targetElement = this.targetCtxElement(targetCtx) || this.el;
@@ -7226,9 +8282,19 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         (el) => el.name === name
       );
       if (inputs.length === 0) {
-        logError(`no live file inputs found matching the name "${name}"`);
+        this.logError(
+          "upload.input-not-found",
+          `no live file inputs found matching the name "${name}"`,
+          { name },
+          { attribution: "app" }
+        );
       } else if (inputs.length > 1) {
-        logError(`duplicate live file inputs found matching the name "${name}"`);
+        this.logError(
+          "upload.duplicate-input",
+          `duplicate live file inputs found matching the name "${name}"`,
+          { name, inputs },
+          { attribution: "app" }
+        );
       } else {
         dom_default.dispatchEvent(inputs[0], PHX_TRACK_UPLOADS, {
           detail: { files: filesOrBlobs }
@@ -7289,6 +8355,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       );
     }
     pushLinkPatch(e, href, targetEl, callback) {
+      href = resolveURL(href);
       const linkRef = this.liveSocket.setPendingLink(href);
       const loading = e.isTrusted && e.type !== "popstate";
       const refGen = targetEl ? () => this.putRef(
@@ -7297,13 +8364,12 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         "click"
       ) : null;
       const fallback = () => this.liveSocket.redirect(window.location.href, null, null);
-      const url = href.startsWith("/") ? `${location.protocol}//${location.host}${href}` : href;
-      this.pushWithReply(refGen, "live_patch", { url }).then(
-        ({ resp }) => {
+      this.pushWithReply(refGen, "live_patch", { url: href }).then((result) => {
+        if (result.type === "ok") {
           this.liveSocket.requestDOMUpdate(() => {
-            if (resp.link_redirect) {
+            if (result.resp.link_redirect) {
               this.liveSocket.replaceMain(href, null, callback, linkRef);
-            } else if (resp.redirect) {
+            } else if (result.resp.redirect) {
               return;
             } else {
               if (this.liveSocket.commitPendingLink(linkRef)) {
@@ -7313,9 +8379,10 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               callback && callback(linkRef);
             }
           });
-        },
-        ({ error: _error, timeout: _timeout }) => fallback()
-      );
+        } else {
+          fallback();
+        }
+      });
     }
     getFormsForRecovery() {
       if (this.joinCount === 0) {
@@ -7329,7 +8396,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         (form) => form.getAttribute(this.binding(PHX_AUTO_RECOVER)) !== "ignore"
       ).map((form) => {
         const clonedForm = form.cloneNode(true);
-        morphdom_esm_default(clonedForm, form, {
+        index_default(clonedForm, form, {
           onBeforeElUpdated: (fromEl, toEl) => {
             dom_default.copyPrivates(fromEl, toEl);
             if (fromEl.getAttribute("form") === form.id && fromEl.parentNode) {
@@ -7344,7 +8411,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         );
         Array.from(externalElements).forEach((el) => {
           const clonedEl = el.cloneNode(true);
-          morphdom_esm_default(clonedEl, el);
+          index_default(clonedEl, el);
           dom_default.copyPrivates(clonedEl, el);
           clonedEl.removeAttribute("form");
           clonedForm.appendChild(clonedEl);
@@ -7353,33 +8420,68 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }).reduce((acc, form) => {
         acc[form.id] = form;
         return acc;
-      }, {});
+      }, /* @__PURE__ */ Object.create(null));
+    }
+    // Whether the component is on the page or in the clone that collects the
+    // updates for a locked element. Clones can be nested.
+    findComponentOrClone(cid, root = document) {
+      if (dom_default.findComponent(this.id, cid, root))
+        return true;
+      return dom_default.all(root, `[${PHX_REF_LOCK}]`).some((lock) => {
+        const clone2 = dom_default.private(lock, PHX_REF_LOCK);
+        const owned = root !== document || this.ownsElement(lock);
+        return clone2 && owned && this.findComponentOrClone(cid, clone2);
+      });
     }
     maybePushComponentsDestroyed(destroyedCIDs) {
       let willDestroyCIDs = destroyedCIDs.filter((cid) => {
         return dom_default.findComponent(this.id, cid) === null;
       });
-      const onError = (error) => {
+      const onError = (result, cids) => {
         if (!this.isDestroyed()) {
-          logError("Failed to push components destroyed", error);
+          this.logError(
+            "component.destroy-push-failed",
+            "Failed to push components destroyed",
+            { error: result.error, cids },
+            result.context
+          );
         }
       };
       if (willDestroyCIDs.length > 0) {
         willDestroyCIDs.forEach((cid) => this.rendered.resetRender(cid));
-        this.pushWithReply(null, "cids_will_destroy", { cids: willDestroyCIDs }).then(() => {
-          this.liveSocket.requestDOMUpdate(() => {
-            let completelyDestroyCIDs = willDestroyCIDs.filter((cid) => {
-              return dom_default.findComponent(this.id, cid) === null;
+        const report = Symbol();
+        willDestroyCIDs.forEach((cid) => this.destroyReports.set(cid, report));
+        const takeLatest = () => willDestroyCIDs.filter((cid) => {
+          if (this.destroyReports.get(cid) !== report)
+            return false;
+          this.destroyReports.delete(cid);
+          return true;
+        });
+        this.pushWithReply(null, "cids_will_destroy", {
+          cids: willDestroyCIDs
+        }).then((result) => {
+          if (result.type === "ok") {
+            this.liveSocket.requestDOMUpdate(() => {
+              let completelyDestroyCIDs = takeLatest().filter((cid) => {
+                return !this.findComponentOrClone(cid);
+              });
+              if (completelyDestroyCIDs.length > 0) {
+                this.pushWithReply(null, "cids_destroyed", {
+                  cids: completelyDestroyCIDs
+                }).then((result2) => {
+                  if (result2.type === "ok") {
+                    this.rendered.pruneCIDs(result2.resp.cids);
+                  } else {
+                    onError(result2, completelyDestroyCIDs);
+                  }
+                });
+              }
             });
-            if (completelyDestroyCIDs.length > 0) {
-              this.pushWithReply(null, "cids_destroyed", {
-                cids: completelyDestroyCIDs
-              }).then(({ resp }) => {
-                this.rendered.pruneCIDs(resp.cids);
-              }).catch(onError);
-            }
-          });
-        }).catch(onError);
+          } else {
+            takeLatest();
+            onError(result, willDestroyCIDs);
+          }
+        });
       }
     }
     ownsElement(el) {
@@ -7416,12 +8518,14 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
     }
   };
+  var BUFFERS = Object.freeze({ RenderingBuffer, ReportingBuffer });
   var LiveSocket = class {
     /**
      * Creates a new LiveSocket instance.
      */
     constructor(url, phxSocket, opts = {}) {
       this.unloaded = false;
+      this.buffers = BUFFERS;
       if (!phxSocket || phxSocket.constructor.name === "Object") {
         throw new Error(`
       a phoenix Socket must be provided as the second argument to the LiveSocket constructor. For example:
@@ -7449,6 +8553,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.currentLocation = clone(window.location);
       this.hooks = opts.hooks || {};
       this.uploaders = opts.uploaders || {};
+      this.RenderingBuffer = RenderingBuffer;
       this.loaderTimeout = opts.loaderTimeout || LOADER_TIMEOUT;
       this.disconnectedTimeout = opts.disconnectedTimeout || DISCONNECTED_TIMEOUT;
       this.reloadWithJitterTimer = null;
@@ -7461,6 +8566,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.boundTopLevelEvents = false;
       this.boundEventNames = /* @__PURE__ */ new Set();
       this.blockPhxChangeWhileComposing = opts.blockPhxChangeWhileComposing || false;
+      this.cascadePhxRemoveOnNavigation = opts.cascadePhxRemoveOnNavigation ?? true;
       this.serverCloseRef = null;
       this.domCallbacks = Object.assign(
         {
@@ -7488,13 +8594,37 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
      * Returns the version of the LiveView client.
      */
     version() {
-      return "1.2.7";
+      return "1.2.18";
     }
     /**
      * Returns true if profiling is enabled. See {@link enableProfiling} and {@link disableProfiling}.
      */
     isProfileEnabled() {
       return this.sessionStorage.getItem(PHX_LV_PROFILE) === "true";
+    }
+    /**
+     * Installs a rendered buffer: what the renderer writes rendered HTML through.
+     *
+     * A buffer can observe or annotate the output — for example to mark which
+     * HEEx function components re-rendered, for a debugging overlay. See
+     * {@link RenderingBuffer} for the protocol a buffer implements.
+     *
+     * It applies to views that are already mounted as well as to views that join
+     * later, and nothing is re-rendered to install it: it sees each part of the
+     * page the next time a patch renders that part, so a buffer that annotates
+     * the output leaves whatever is already in the DOM untouched until then.
+     *
+     *     const previous = liveSocket.attachDebugBuffer(MyBuffer)
+     *
+     * @param bufferClass - a class extending {@link RenderingBuffer}.
+     * @returns The class installed until now, to restore it with.
+     *
+     * @internal
+     */
+    attachDebugBuffer(bufferClass) {
+      const current = this.RenderingBuffer;
+      this.RenderingBuffer = bufferClass;
+      return current;
     }
     /**
      * Returns true if debugging is enabled. See {@link enableDebug} and {@link disableDebug}.
@@ -7573,7 +8703,8 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
      * Connects to the LiveView server.
      */
     connect() {
-      if (window.location.hostname === "localhost" && !this.isDebugDisabled()) {
+      const host = window.location.hostname.toLowerCase();
+      if ((host === "localhost" || host.endsWith(".localhost")) && !this.isDebugDisabled()) {
         this.enableDebug();
       }
       const doConnect = () => {
@@ -7638,7 +8769,9 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         return;
       }
       if (this.main && this.isConnected()) {
-        this.log(this.main, "socket", () => ["disconnect for page nav"]);
+        this.log(this.main, "socket", () => ["disconnect for page nav"], {
+          code: "socket.page-navigation-disconnect"
+        });
       }
       this.unloaded = true;
       this.destroyAllViews();
@@ -7659,13 +8792,28 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       return result;
     }
     /** @internal */
-    log(view, kind, msgCallback) {
+    log(view, kind, msgCallback, diagnostic) {
+      const debugEnabled = this.isDebugEnabled();
+      const level = diagnostic?.level ?? "debug";
+      const emitDiagnostic = !!diagnostic && (level !== "debug" || debugEnabled);
+      if (!this.viewLogger && !debugEnabled && !emitDiagnostic) {
+        return;
+      }
+      const [message, obj] = msgCallback();
       if (this.viewLogger) {
-        const [msg, obj] = msgCallback();
-        this.viewLogger(view, kind, msg, obj);
-      } else if (this.isDebugEnabled()) {
-        const [msg, obj] = msgCallback();
-        debug(view, kind, msg, obj);
+        this.viewLogger(view, kind, message, obj);
+      } else if (debugEnabled) {
+        debug(view, kind, message, obj);
+      }
+      if (emitDiagnostic && diagnostic) {
+        dispatchDiagnostic({
+          level,
+          code: diagnostic.code,
+          message,
+          viewId: view.id,
+          metadata: diagnostic.metadata?.(),
+          ...diagnostic.context || { attribution: "unknown" }
+        });
       }
     }
     /** @internal */
@@ -7714,13 +8862,28 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           return;
         }
         view.destroy();
-        log ? log() : this.log(view, "join", () => [
-          `encountered ${tries} consecutive reloads`
-        ]);
+        log ? log() : this.log(
+          view,
+          "join",
+          () => [`encountered ${tries} consecutive reloads`],
+          {
+            code: "view.reload-attempts",
+            metadata: () => ({ tries })
+          }
+        );
         if (tries >= this.maxReloads) {
-          this.log(view, "join", () => [
-            `exceeded ${this.maxReloads} consecutive reloads. Entering failsafe mode`
-          ]);
+          this.log(
+            view,
+            "join",
+            () => [
+              `exceeded ${this.maxReloads} consecutive reloads. Entering failsafe mode`
+            ],
+            {
+              code: "view.reload-failsafe",
+              level: "error",
+              metadata: () => ({ tries, maxReloads: this.maxReloads })
+            }
+          );
         }
         if (this.pendingLink !== null) {
           window.location.href = this.pendingLink;
@@ -7750,7 +8913,15 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }
       let callbacks = window[`phx_hook_${name}`];
       if (!callbacks || typeof callbacks !== "function") {
-        logError("a runtime hook must be a function", runtimeHook);
+        logError(
+          "hook.runtime-not-function",
+          "a runtime hook must be a function",
+          {
+            runtimeHook,
+            name
+          },
+          { attribution: "app" }
+        );
         return;
       }
       const hookDefiniton = callbacks();
@@ -7758,8 +8929,10 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         return hookDefiniton;
       }
       logError(
+        "hook.runtime-invalid-return",
         "runtime hook must return an object with hook callbacks or an instance of ViewHook",
-        runtimeHook
+        { runtimeHook, name },
+        { attribution: "app" }
       );
     }
     /** @internal */
@@ -7836,10 +9009,10 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       const liveReferer = this.currentLocation.href;
       this.outgoingMainEl = this.outgoingMainEl || this.main.el;
       const stickies = dom_default.findPhxSticky(document) || [];
-      const removeEls = dom_default.all(
+      const removeEls = this.phxRemoveElementsForNavigation(
         this.outgoingMainEl,
-        `[${this.binding("remove")}]`
-      ).filter((el) => !dom_default.isChildOfAny(el, stickies));
+        stickies
+      );
       const newMainEl = dom_default.cloneNode(this.outgoingMainEl, "");
       const oldMainView = this.main;
       oldMainView.showLoader(this.loaderTimeout);
@@ -7850,7 +9023,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.main.join((joinCount, onDone) => {
         if (joinCount === 1 && this.commitPendingLink(linkRef)) {
           this.requestDOMUpdate(() => {
-            removeEls.forEach((el) => el.remove());
+            removeEls.forEach((el) => {
+              if (!el.isSameNode(this.outgoingMainEl)) {
+                el.remove();
+              }
+            });
             stickies.forEach((el) => newMainEl.appendChild(el));
             this.outgoingMainEl.replaceWith(newMainEl);
             this.outgoingMainEl = null;
@@ -7859,6 +9036,13 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           });
         }
       });
+    }
+    phxRemoveElementsForNavigation(mainEl, stickies = dom_default.findPhxSticky(document) || []) {
+      const removeSelector = `[${this.binding("remove")}]`;
+      const removeEls = this.cascadePhxRemoveOnNavigation ? [mainEl, ...dom_default.all(mainEl, removeSelector)] : [mainEl];
+      return removeEls.filter(
+        (el) => el.matches(removeSelector) && !dom_default.isChildOfAny(el, stickies)
+      );
     }
     /** @internal */
     transitionRemoves(elements, view, callback) {
@@ -7966,15 +9150,17 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     /** @internal */
     bindTopLevelEvents({ dead } = {}) {
+      if (this.serverCloseRef === null) {
+        this.serverCloseRef = this.socket.onClose((event) => {
+          if (event && event.code === 1e3 && this.main) {
+            return this.reloadWithJitter(this.main);
+          }
+        });
+      }
       if (this.boundTopLevelEvents) {
         return;
       }
       this.boundTopLevelEvents = true;
-      this.serverCloseRef = this.socket.onClose((event) => {
-        if (event && event.code === 1e3 && this.main) {
-          return this.reloadWithJitter(this.main);
-        }
-      });
       document.body.addEventListener("click", function() {
       });
       window.addEventListener(
@@ -8026,6 +9212,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         }
       );
       this.on("dragover", (e) => e.preventDefault());
+      const dropTargetDragDepths = /* @__PURE__ */ new WeakMap();
       this.on("dragenter", (e) => {
         let target = e.target && dom_default.elementFromTarget(e.target);
         if (!target) {
@@ -8036,7 +9223,11 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           return;
         }
         if (eventContainsFiles(e)) {
-          this.js().addClass(dropzone, PHX_DROP_TARGET_ACTIVE_CLASS);
+          const dragDepth = (dropTargetDragDepths.get(dropzone) || 0) + 1;
+          dropTargetDragDepths.set(dropzone, dragDepth);
+          if (dragDepth === 1) {
+            this.js().addClass(dropzone, PHX_DROP_TARGET_ACTIVE_CLASS);
+          }
         }
       });
       this.on("dragleave", (e) => {
@@ -8048,8 +9239,13 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         if (!dropzone || !(dropzone instanceof HTMLElement)) {
           return;
         }
-        const rect = dropzone.getBoundingClientRect();
-        if (e.clientX <= rect.left || e.clientX >= rect.right || e.clientY <= rect.top || e.clientY >= rect.bottom) {
+        const dragDepth = dropTargetDragDepths.get(dropzone);
+        if (dragDepth === void 0) {
+          return;
+        } else if (dragDepth > 1) {
+          dropTargetDragDepths.set(dropzone, dragDepth - 1);
+        } else {
+          dropTargetDragDepths.delete(dropzone);
           this.js().removeClass(dropzone, PHX_DROP_TARGET_ACTIVE_CLASS);
         }
       });
@@ -8063,6 +9259,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         if (!dropzone || !(dropzone instanceof HTMLElement)) {
           return;
         }
+        dropTargetDragDepths.delete(dropzone);
         this.js().removeClass(dropzone, PHX_DROP_TARGET_ACTIVE_CLASS);
         if (!e.dataTransfer) {
           return;
@@ -8268,29 +9465,48 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           );
         }, 100);
       });
+      let traversedFrom = null;
+      if (window.navigation) {
+        window.navigation.addEventListener("currententrychange", (event) => {
+          traversedFrom = event.navigationType === "traverse" ? event.from : null;
+        });
+      }
       window.addEventListener(
         "popstate",
         (event) => {
-          if (!this.registerNewLocation(window.location)) {
+          const from = traversedFrom;
+          traversedFrom = null;
+          if (!this.isNewLocation(window.location)) {
             return;
           }
           const { type, backType, id, scroll, position } = event.state || {};
           const href = window.location.href;
-          const isForward = position > this.currentHistoryPosition;
+          const isForward = from ? window.navigation.currentEntry.index > from.index : position > this.currentHistoryPosition;
           const navType = isForward ? type : backType || type;
+          const direction = isForward ? "forward" : "backward";
+          const detail = {
+            href,
+            patch: navType === "patch",
+            pop: true,
+            direction
+          };
+          if (!this.dispatchBeforeNavigate(detail)) {
+            if (from) {
+              window.navigation.traverseTo(from.key);
+            } else if (isForward) {
+              history.back();
+            } else {
+              history.forward();
+            }
+            return;
+          }
+          this.registerNewLocation(window.location);
           this.currentHistoryPosition = position || 0;
           this.sessionStorage.setItem(
             PHX_LV_HISTORY_POSITION,
             this.currentHistoryPosition.toString()
           );
-          dom_default.dispatchEvent(window, "phx:navigate", {
-            detail: {
-              href,
-              patch: navType === "patch",
-              pop: true,
-              direction: isForward ? "forward" : "backward"
-            }
-          });
+          dom_default.dispatchEvent(window, "phx:navigate", { detail });
           this.requestDOMUpdate(() => {
             const callback = () => {
               this.maybeScroll(scroll);
@@ -8316,7 +9532,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             PHX_LIVE_LINK
           );
           const type = target && target.getAttribute(PHX_LIVE_LINK);
-          if (!type || !this.isConnected() || !this.main || dom_default.wantsNewTab(e)) {
+          if (!type || !this.isConnected() || !this.main || dom_default.wantsNewTab(e, target)) {
             return;
           }
           const href = target.href instanceof SVGAnimatedString ? target.href.baseVal : target.href;
@@ -8326,25 +9542,39 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               `expected ${PHX_LINK_STATE} to be "replace" or "push", got: ${linkState}`
             );
           }
+          if (type !== "patch" && type !== "redirect") {
+            throw new Error(
+              `expected ${PHX_LIVE_LINK} to be "patch" or "redirect", got: ${type}`
+            );
+          }
           e.preventDefault();
           e.stopImmediatePropagation();
           if (this.pendingLink === href) {
             return;
           }
-          this.requestDOMUpdate(() => {
-            if (type === "patch") {
-              this.pushHistoryPatch(e, href, linkState, target);
-            } else if (type === "redirect") {
-              this.historyRedirect(e, href, linkState, null, target);
-            } else {
-              throw new Error(
-                `expected ${PHX_LIVE_LINK} to be "patch" or "redirect", got: ${type}`
-              );
-            }
-            const phxClick = target.getAttribute(this.binding("click"));
+          const detail = {
+            href,
+            patch: type === "patch",
+            pop: false,
+            direction: "forward"
+          };
+          const phxClick = target.getAttribute(this.binding("click"));
+          const execPhxClick = () => {
             if (phxClick) {
               this.requestDOMUpdate(() => this.execJS(target, phxClick, "click"));
             }
+          };
+          if (!this.dispatchBeforeNavigate(detail)) {
+            execPhxClick();
+            return;
+          }
+          this.requestDOMUpdate(() => {
+            if (type === "patch") {
+              this.pushHistoryPatch(e, href, linkState, target);
+            } else {
+              this.historyRedirect(e, href, linkState, null, target);
+            }
+            execPhxClick();
           });
         },
         false
@@ -8371,6 +9601,10 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       dom_default.dispatchEvent(window, "phx:page-loading-start", { detail: info });
       const done = () => dom_default.dispatchEvent(window, "phx:page-loading-stop", { detail: info });
       return callback ? callback(done) : done;
+    }
+    /** @internal */
+    dispatchBeforeNavigate(detail) {
+      return dom_default.dispatchEvent(window, "phx:before-navigate", { detail });
     }
     /** @internal */
     pushHistoryPatch(e, href, linkState, targetEl) {
@@ -8418,10 +9652,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       if (!this.isConnected() || !(this.main && this.main.isMain())) {
         return browser_default.redirect(href, flash);
       }
-      if (/^\/$|^\/[^\/]+.*$/.test(href)) {
-        const { protocol, host } = window.location;
-        href = `${protocol}//${host}${href}`;
-      }
+      href = resolveURL(href);
       const scroll = window.scrollY;
       this.withPageLoading({ to: href, kind: "redirect" }, (done) => {
         this.replaceMain(href, flash, (linkRef) => {
@@ -8459,11 +9690,19 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     /** @internal */
     registerNewLocation(newLocation) {
+      if (!this.isNewLocation(newLocation)) {
+        return false;
+      } else {
+        this.currentLocation = clone(newLocation);
+        return true;
+      }
+    }
+    /** @internal */
+    isNewLocation(newLocation) {
       const { pathname, search } = this.currentLocation;
       if (pathname + search === newLocation.pathname + newLocation.search) {
         return false;
       } else {
-        this.currentLocation = clone(newLocation);
         return true;
       }
     }
@@ -8480,7 +9719,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           externalFormSubmitted = true;
           e.preventDefault();
           this.withinOwners(e.target, (view) => {
-            view.disableForm(e.target);
+            view.disableForm(e.target, phxChange);
             window.requestAnimationFrame(() => {
               if (dom_default.isUnloadableFormSubmit(e)) {
                 this.unload();
@@ -8501,7 +9740,6 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           return;
         }
         e.preventDefault();
-        e.target.disabled = true;
         this.withinOwners(e.target, (view) => {
           js_default.exec(e, "submit", phxEvent, view, e.target, [
             "push",
