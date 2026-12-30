@@ -133,4 +133,18 @@ defmodule Monitorex.EventTest do
       assert Event.sanitize(event) == event
     end
   end
+
+  describe "truncate_body/2" do
+    test "cuts text between characters" do
+      assert Event.truncate_body("aé", 3) == "aé"
+      assert Event.truncate_body("aé", 2) == "a"
+      assert Event.truncate_body("€", 2) == ""
+      assert Event.truncate_body("a😀b", 4) == "a"
+      assert Event.truncate_body(nil, 2) == nil
+    end
+
+    test "keeps the requested number of bytes of binary data" do
+      assert Event.truncate_body(<<0x89, 0xFF, 0xC3, 0xA9>>, 3) == <<0x89, 0xFF, 0xC3>>
+    end
+  end
 end

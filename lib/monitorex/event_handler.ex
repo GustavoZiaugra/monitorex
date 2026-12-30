@@ -961,7 +961,6 @@ defmodule Monitorex.EventHandler do
   defp truncate_body(body, max) when is_binary(body) and byte_size(body) <= max, do: body
 
   defp truncate_body(body, max) when is_binary(body) do
-    <<trimmed::binary-size(^max), _rest::binary>> = body
-    trimmed <> "\n[truncated]"
+    Event.truncate_body(body, max) <> "\n[truncated]"
   end
 end

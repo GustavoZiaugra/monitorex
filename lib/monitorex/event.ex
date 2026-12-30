@@ -185,6 +185,25 @@ defmodule Monitorex.Event do
 
   def valid_utf8(value), do: value
 
+  @doc false
+  # Cuts text between characters, because a part of one is not valid UTF-8. Other
+  # data is cut at exactly `max` bytes.
+  @spec truncate_body(body :: binary() | nil, max :: non_neg_integer()) :: binary() | nil
+  def truncate_body(nil, _max), do: nil
+  def truncate_body(body, max) when is_binary(body) and byte_size(body) <= max, do: body
+
+  def truncate_body(body, max) when is_binary(body),
+    do: body |> binary_part(0, max) |> drop_partial_character()
+
+  @doc false
+  @spec drop_partial_character(text :: binary()) :: binary()
+  def drop_partial_character(text) do
+    case :unicode.characters_to_binary(text) do
+      {:incomplete, complete, _rest} -> complete
+      _ -> text
+    end
+  end
+
   @doc """
   Extracts the host from a `URI.t()` struct or a URL string.
 
